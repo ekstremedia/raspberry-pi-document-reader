@@ -1,0 +1,5 @@
+flask>=3.1
+gunicorn>=23
+pymupdf>=1.26
+pillow>=11
+ollama>=0.4.0

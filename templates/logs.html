@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}Logs · {{ doc.original_name }}{% endblock %}
+{% block content %}
+<section class="doc-header">
+  <div class="doc-header-left">
+    <h1 class="doc-title">Logs — {{ doc.original_name }}</h1>
+    <p class="doc-sub">{{ doc.model }} · uploaded {{ doc.created_at }}</p>
+  </div>
+  <div class="doc-header-right">
+    <span class="badge badge-{{ doc.status }}">{{ doc.status }}</span>
+    <a class="btn btn-ghost" href="{{ url_for('main.document', doc_id=doc.id) }}">← Document</a>
+    <a class="btn btn-ghost" href="{{ url_for('main.doc_log', doc_id=doc.id) }}?raw=1" target="_blank">Raw</a>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="logview" id="logview"><p class="empty-hint">Loading…</p></div>
+  <p class="logview-footer" id="logview-footer"></p>
+</section>
+
+<div id="log-data" hidden
+     data-raw-url="{{ url_for('main.doc_log', doc_id=doc.id) }}?raw=1"
+     data-active="{{ 1 if active else 0 }}"></div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+  "use strict";
+  const view = document.getElementById("logview");
+  const footer = document.getElementById("logview-footer");
+  const cfg = document.getElementById("log-data").dataset;
+  let lineCount = 0;
+
+  function classify(msg) {
+    if (/ERROR|Stopped/i.test(msg)) return "err";
+    if (/finished|Done\.|Saving/.test(msg)) return "ok";
+    if (/^(render|ocr): /.test(msg)) return "phase";
+    return "";
+  }
+
+  function render(text) {
+    const lines = text.split("\n").filter(Boolean);
+    if (lines.length === lineCount) return;
+    const stick = view.scrollHeight - view.scrollTop - view.clientHeight < 60;
+    view.innerHTML = "";
+    for (const line of lines) {
+      const m = line.match(/^\[(.+?)\] (.*)$/);
+      const row = document.createElement("div");
+      row.className = "logline " + classify(m ? m[2] : line);
+      if (m) {
+        const t = document.createElement("span");
+        t.className = "logline-time";
+        t.textContent = m[1];
+        row.appendChild(t);
+        row.appendChild(document.createTextNode(m[2]));
+      } else {
+        row.appendChild(document.createTextNode(line));
+      }
+      view.appendChild(row);
+    }
+    if (!lines.length) view.innerHTML = '<p class="empty-hint">No log entries yet.</p>';
+    lineCount = lines.length;
+    footer.textContent = lines.length + " entries";
+    if (stick || lineCount <= 1) view.scrollTop = view.scrollHeight;
+  }
+
+  function poll() {
+    fetch(cfg.rawUrl, { cache: "no-store" })
+      .then((r) => r.text())
+      .then(render)
+      .catch(() => {});
+  }
+  poll();
+  if (cfg.active === "1") setInterval(poll, 3000);
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}{{ doc.original_name }} · Pi Document Reader{% endblock %}
+{% block content %}
+<section class="doc-header">
+  <div class="doc-header-left">
+    <h1 class="doc-title" title="{{ doc.original_name }}">{{ doc.original_name }}</h1>
+    <p class="doc-sub">{{ doc.model }} · {{ doc.dpi }} dpi · uploaded {{ doc.created_at }}</p>
+  </div>
+  <div class="doc-header-right">
+    <span class="badge badge-{{ doc.status }}" id="doc-badge">{{ doc.status }}</span>
+    <a class="btn btn-ghost" href="{{ url_for('main.doc_log', doc_id=doc.id) }}" target="_blank">📜 Logs</a>
+    <a class="btn btn-ghost hidden" id="download-btn"
+       href="{{ url_for('main.result_md', doc_id=doc.id) }}?download=1">⬇ Markdown</a>
+    <form method="post" action="{{ url_for('main.retry', doc_id=doc.id) }}" class="inline-form retry-form hidden" id="retry-form">
+      <select name="model" id="retry-model" title="Model for retry">
+        <option value="">same model</option>
+      </select>
+      <button class="btn btn-ghost" type="submit">↻ Retry</button>
+    </form>
+    <form method="post" action="{{ url_for('main.stop', doc_id=doc.id) }}" class="inline-form"
+          onsubmit="return confirm('Stop processing this document?')">
+      <button class="btn btn-danger-ghost hidden" id="stop-btn" type="submit">■ Stop</button>
+    </form>
+    <form method="post" action="{{ url_for('main.delete', doc_id=doc.id) }}" class="inline-form"
+          onsubmit="return confirm('Delete this document and its results?')">
+      <button class="btn btn-danger-ghost" id="delete-btn" type="submit">🗑 Delete</button>
+    </form>
+  </div>
+</section>
+
+<section class="progress-card" id="progress-card">
+  <div class="phase-track" id="phase-track">
+    <div class="phase" data-phase="upload"><span class="phase-dot"></span>Upload</div>
+    <div class="phase" data-phase="render"><span class="phase-dot"></span><span class="phase-label" id="phase-render-label">Render</span></div>
+    <div class="phase" data-phase="ocr"><span class="phase-dot"></span><span class="phase-label" id="phase-ocr-label">OCR</span></div>
+    <div class="phase" data-phase="done"><span class="phase-dot"></span>Done</div>
+  </div>
+  <div class="bar big"><div class="bar-fill" id="progress-fill"></div></div>
+  <div class="progress-caption" id="progress-caption">Waiting…</div>
+  <div class="error-box hidden" id="error-box"></div>
+</section>
+
+<section class="live-grid">
+  <div class="panel">
+    <h3>Pages</h3>
+    <div class="thumb-grid" id="thumb-grid"></div>
+  </div>
+  <div class="panel">
+    <h3 id="stream-title">Live text</h3>
+    <div class="stream-pane" id="stream-pane"><span class="stream-hint" id="stream-hint">Recognized text will stream here, word by word, once OCR starts.</span><span class="caret" id="caret"></span></div>
+    <h3>Activity</h3>
+    <div class="log-pane" id="log-pane"></div>
+  </div>
+</section>
+
+<section class="panel results-panel hidden" id="results-panel">
+  <h3>Extracted text</h3>
+  <div id="page-texts"></div>
+</section>
+
+<div class="viewer hidden" id="viewer" aria-modal="true" role="dialog">
+  <div class="viewer-topbar">
+    <span class="viewer-counter" id="viewer-counter">1 / 1</span>
+    <div class="viewer-actions">
+      <button class="btn btn-ghost" id="viewer-text-toggle">Text</button>
+      <button class="btn btn-ghost" id="viewer-zoom-out">−</button>
+      <button class="btn btn-ghost" id="viewer-zoom-reset">100%</button>
+      <button class="btn btn-ghost" id="viewer-zoom-in">+</button>
+      <button class="btn btn-ghost" id="viewer-close">✕</button>
+    </div>
+  </div>
+  <button class="viewer-nav prev" id="viewer-prev">‹</button>
+  <div class="viewer-body" id="viewer-body">
+    <div class="viewer-stage" id="viewer-stage">
+      <img class="viewer-img" id="viewer-img" alt="Document page">
+    </div>
+    <div class="viewer-textpane hidden" id="viewer-textpane"></div>
+  </div>
+  <button class="viewer-nav next" id="viewer-next">›</button>
+</div>
+
+<div id="doc-data" hidden
+     data-doc-id="{{ doc.id }}"
+     data-status="{{ doc.status }}"
+     data-error="{{ doc.error or '' }}"
+     data-page-count="{{ doc.page_count or 0 }}"
+     data-queue-ahead="{{ queue_ahead or 0 }}"
+     data-models-url="{{ url_for('main.api_models') }}"
+     data-events-url="{{ url_for('main.events', doc_id=doc.id) }}"
+     data-page-url="{{ url_for('main.page_image', doc_id=doc.id, page_no=9999) }}"
+     data-thumb-url="{{ url_for('main.page_thumb', doc_id=doc.id, page_no=9999) }}"
+     data-text-url="{{ url_for('main.page_text', doc_id=doc.id, page_no=9999) }}"></div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/viewer.js') }}"></script>
+<script src="{{ url_for('static', filename='js/document.js') }}"></script>
+{% endblock %}
