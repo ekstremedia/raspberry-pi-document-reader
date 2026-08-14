@@ -45,18 +45,33 @@ class EventBroker:
 
     def live_state(self, doc_id: int) -> dict:
         with self._lock:
-            return dict(self._live.get(doc_id, {}))
+            state = dict(self._live.get(doc_id, {}))
+            # Copy the nested summaries too: the caller serializes this
+            # while the worker may still be appending chunks.
+            state["summaries"] = {
+                sid: dict(entry)
+                for sid, entry in (state.get("summaries") or {}).items()
+            }
+            return state
 
     def clear(self, doc_id: int) -> None:
+        """Drop the OCR live state; running summaries keep theirs."""
         with self._lock:
-            self._live.pop(doc_id, None)
+            state = self._live.get(doc_id)
+            if state is None:
+                return
+            if state.get("summaries"):
+                for key in ("phase", "current", "total", "partial_page",
+                            "partial_text", "partial_thinking"):
+                    state[key] = _BLANK[key]
+            else:
+                self._live.pop(doc_id, None)
 
     def _update_live(self, doc_id: int, kind: str, payload: dict) -> None:
-        state = self._live.setdefault(
-            doc_id, {"phase": None, "current": 0, "total": 0,
-                     "partial_page": None, "partial_text": "",
-                     "partial_thinking": ""}
-        )
+        state = self._live.setdefault(doc_id, dict(_BLANK, summaries={}))
+        if kind.startswith("summary_"):
+            self._update_summary(state, kind, payload)
+            return
         if kind == "progress":
             state["phase"] = payload.get("phase")
             state["current"] = payload.get("current", 0)
@@ -83,5 +98,29 @@ class EventBroker:
             state["partial_text"] = ""
             state["partial_thinking"] = ""
 
+    @staticmethod
+    def _update_summary(state: dict, kind: str, payload: dict) -> None:
+        """Track one in-flight summary per id so reconnects replay it."""
+        summaries = state.setdefault("summaries", {})
+        sid = payload.get("id")
+        if sid is None:
+            return
+        if kind in ("summary_done", "summary_error"):
+            summaries.pop(sid, None)
+            return
+        entry = summaries.setdefault(
+            sid, {"id": sid, "model": payload.get("model"),
+                  "status": "running", "text": "", "thinking": ""})
+        if kind == "summary_status":
+            entry["status"] = payload.get("status", entry["status"])
+            entry["model"] = payload.get("model") or entry["model"]
+        elif kind == "summary_chunk":
+            entry["text"] += payload.get("text", "")
+        elif kind == "summary_thinking":
+            entry["thinking"] += payload.get("text", "")
+
+
+_BLANK = {"phase": None, "current": 0, "total": 0, "partial_page": None,
+          "partial_text": "", "partial_thinking": ""}
 
 broker = EventBroker()

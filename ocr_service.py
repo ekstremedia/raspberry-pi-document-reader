@@ -11,6 +11,7 @@ from __future__ import annotations
 import queue
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -49,6 +50,31 @@ def list_models(url: str = config.OLLAMA_URL) -> list[str]:
         raise OCRServiceError(f"Could not fetch models from {url}: {exc}") from exc
     tags.discard("")
     return sorted(tags, key=str.lower)
+
+
+def unload_other_models(client: ollama.Client, keep: str,
+                        emit: EventCallback | None = None) -> None:
+    """Evict every resident model except ``keep``.
+
+    Ollama keeps a model in RAM for five minutes after a request and, on a
+    CPU-only host, is happy to hold three at once. On this 8 GB Pi that is
+    an out-of-memory reboot waiting to happen the moment someone compares
+    a 1.7B model with an 8B one. A zero keep_alive request unloads a model
+    immediately, so we make room before loading the next one.
+    """
+    try:
+        loaded = [(getattr(m, "model", None) or "") for m in client.ps().models]
+    except Exception:
+        return
+    for name in loaded:
+        if not name or name == keep:
+            continue
+        if emit is not None:
+            emit("log", {"msg": f"Unloading {name} to free memory..."})
+        try:
+            client.generate(model=name, prompt="", keep_alive=0)
+        except Exception:
+            pass
 
 
 def tesseract_available() -> bool:
@@ -137,12 +163,27 @@ def _messages_for(model: str, image_path: Path) -> list[dict]:
     ]
 
 
+_capabilities_cache: dict[str, list[str]] = {}
+
+
+def model_capabilities(client: ollama.Client, model: str) -> list[str]:
+    """Ollama's capability tags for a model ("vision", "thinking", ...).
+
+    Cached: ``show()`` is a round-trip per model and the answer only
+    changes when a model is re-pulled.
+    """
+    if model not in _capabilities_cache:
+        try:
+            info = client.show(model)
+            caps = list(getattr(info, "capabilities", None) or [])
+        except Exception:
+            caps = []
+        _capabilities_cache[model] = caps
+    return _capabilities_cache[model]
+
+
 def model_supports_thinking(client: ollama.Client, model: str) -> bool:
-    try:
-        info = client.show(model)
-        return "thinking" in (getattr(info, "capabilities", None) or [])
-    except Exception:
-        return False
+    return "thinking" in model_capabilities(client, model)
 
 
 def _ocr_page_ollama(client: ollama.Client, model: str, image_path: Path,
@@ -171,9 +212,9 @@ def _ocr_page_ollama(client: ollama.Client, model: str, image_path: Path,
     return "".join(chunks).strip()
 
 
-def _ocr_page_interruptible(client, model, image_path, page_no, emit,
-                            cancelled) -> str:
-    """Run one Ollama page request without blocking the worker on it.
+def call_interruptible(func: Callable[[], object], cancelled,
+                       name: str = "ollama-call"):
+    """Run one Ollama request without blocking the worker on it.
 
     The request runs in a helper thread; the worker polls for the result
     and checks cancellation twice a second. A blocked socket read cannot
@@ -185,23 +226,60 @@ def _ocr_page_interruptible(client, model, image_path, page_no, emit,
 
     def run():
         try:
-            result_q.put(("ok", _ocr_page_ollama(
-                client, model, image_path, page_no, emit, cancelled)))
+            result_q.put(("ok", func()))
         except BaseException as exc:
             result_q.put(("err", exc))
 
-    thread = threading.Thread(
-        target=run, name=f"ocr-page-{page_no}", daemon=True)
+    thread = threading.Thread(target=run, name=name, daemon=True)
     thread.start()
     while True:
         try:
             kind, value = result_q.get(timeout=0.5)
             break
         except queue.Empty:
-            _check_cancel(cancelled)
+            try:
+                _check_cancel(cancelled)
+            except OCRCancelled:
+                with _abandoned_lock:
+                    _abandoned.append(thread)
+                raise
     if kind == "err":
         raise value
     return value
+
+
+_abandoned: list[threading.Thread] = []
+_abandoned_lock = threading.Lock()
+
+
+def wait_for_abandoned(timeout: float = 90.0,
+                       emit: EventCallback | None = None) -> None:
+    """Block until requests abandoned by a Stop have actually finished.
+
+    The model stays loaded — and keeps generating — until Ollama notices
+    the dead connection. Starting the next job before then would load a
+    second model on top of it, which this Pi does not have the RAM for.
+    """
+    with _abandoned_lock:
+        threads = [t for t in _abandoned if t.is_alive()]
+        _abandoned[:] = []
+    if not threads:
+        return
+    if emit is not None:
+        emit("log", {"msg": "Waiting for the stopped request to release "
+                            "the model..."})
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+
+
+def _ocr_page_interruptible(client, model, image_path, page_no, emit,
+                            cancelled) -> str:
+    return call_interruptible(
+        lambda: _ocr_page_ollama(
+            client, model, image_path, page_no, emit, cancelled),
+        cancelled, name=f"ocr-page-{page_no}",
+    )
 
 
 def _ocr_page_tesseract(image_path: Path) -> str:
@@ -242,6 +320,7 @@ def recognize_images(model: str, image_paths: list[Path],
             # Lets the worker force-close the connection on Stop, which
             # interrupts a request blocked in the model's silent prefill.
             register_client(client)
+        unload_other_models(client, model, emit)
         if model_supports_thinking(client, model):
             emit("log", {"msg": f"{model} is a reasoning model — its "
                                 "thinking is shown dimmed in the live view."})

@@ -232,6 +232,76 @@ select {
 .log-pane div { padding: 2px 0; border-bottom: 1px dotted rgba(255,255,255,.04); }
 .log-pane .log-time { color: var(--accent-2); margin-right: 8px; }
 
+/* ---------- AI summaries ---------- */
+.summary-panel { margin-top: 22px; }
+.summary-head {
+  display: flex; justify-content: space-between; align-items: flex-end;
+  gap: 16px; flex-wrap: wrap; margin-bottom: 14px;
+}
+.summary-head h3 { margin: 0; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.summary-note { font-size: .78rem; font-weight: 400; opacity: .75; }
+.summary-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.summary-controls select { min-width: 140px; }
+.summary-controls input[type="text"] {
+  height: var(--control-h); box-sizing: border-box; min-width: 220px;
+  background: var(--bg-raise-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 8px; padding: 0 10px;
+  font: inherit; font-size: .88rem;
+}
+.summary-controls input[type="text"]:focus { outline: none; border-color: var(--accent); }
+.btn-accent { border-color: var(--accent); color: var(--accent); }
+.btn-accent:disabled { opacity: .5; cursor: default; transform: none; }
+
+.summary-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.summary-tab {
+  display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+  height: var(--control-h); padding: 0 14px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg-raise-2);
+  color: var(--text-dim); font: inherit; font-size: .82rem;
+  transition: color .12s ease, border-color .12s ease, transform .12s ease;
+}
+.summary-tab:hover { transform: translateY(-1px); color: var(--text); }
+.summary-tab.active { color: var(--text); border-color: var(--accent); background: rgba(76, 194, 255, .08); }
+.summary-tab .tab-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-dim); }
+.summary-tab.state-done .tab-dot { background: var(--ok); }
+.summary-tab.state-error .tab-dot { background: var(--err); }
+.summary-tab.state-queued .tab-dot { background: var(--warn); }
+.summary-tab.state-running .tab-dot { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+
+.summary-empty { color: var(--text-dim); margin: 0; }
+.summary-meta {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--border);
+  font-size: .82rem; color: var(--text-dim);
+}
+.summary-model { color: var(--text); font-weight: 600; }
+.summary-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.summary-elapsed { color: var(--accent); font-variant-numeric: tabular-nums; }
+.summary-thinking { margin-bottom: 12px; }
+.summary-thinking > summary { cursor: pointer; color: var(--text-dim); font-size: .8rem; }
+.summary-thinking .think {
+  margin-top: 8px; padding: 10px 12px; border-radius: 10px;
+  background: #0a0d13; border: 1px solid var(--border);
+  max-height: 200px; overflow-y: auto; white-space: pre-wrap;
+  color: var(--text-dim); font-style: italic;
+  font: italic .78rem/1.6 ui-monospace, Menlo, Consolas, monospace;
+}
+.summary-text { font-size: .92rem; word-break: break-word; }
+.summary-text p { margin: .5em 0; }
+.summary-text h3, .summary-text h4, .summary-text h5, .summary-text h6 { margin: 1em 0 .3em; color: var(--text); }
+.summary-text ul, .summary-text ol { margin: .4em 0; padding-left: 1.3em; }
+.summary-text li { margin: .2em 0; }
+.summary-text code { background: var(--bg-raise-2); border-radius: 5px; padding: 1px 5px; font-size: .85em; }
+.summary-text table { border-collapse: collapse; margin: .6em 0; width: 100%; font-size: .86rem; }
+.summary-text th, .summary-text td { border: 1px solid var(--border); padding: 5px 9px; text-align: left; }
+.summary-text th { background: var(--bg-raise-2); color: var(--text-dim); font-weight: 600; }
+.summary-stats { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+.chip {
+  padding: 4px 10px; border-radius: 999px; font-size: .76rem;
+  background: var(--bg-raise-2); border: 1px solid var(--border);
+  color: var(--text-dim); white-space: nowrap;
+}
+
 /* log viewer page */
 .logview {
   background: #0a0d13; border: 1px solid var(--border); border-radius: 10px;

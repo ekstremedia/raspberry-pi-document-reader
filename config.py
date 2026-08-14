@@ -7,11 +7,14 @@ STORAGE_DIR = BASE_DIR / "storage"
 DB_PATH = BASE_DIR / "documents.db"
 
 OLLAMA_URL = "http://localhost:11434"
-DEFAULT_MODEL = "glm-ocr:q8_0"
 
 # Pseudo-model id for the classic CPU engine; never sent to Ollama.
 TESSERACT_MODEL_ID = "tesseract"
 TESSERACT_LANGS = "nor+eng"
+
+# Tesseract is the default engine: ~1.4 s/page against 2-3 min/page for the
+# vision models on this Pi. GLM-OCR stays one dropdown entry away.
+DEFAULT_MODEL = TESSERACT_MODEL_ID
 
 DPI_OPTIONS = [100, 150, 200, 300]
 DEFAULT_DPI = 150
@@ -55,3 +58,65 @@ SYSTEM_PROMPT = (
     "introductory/concluding remarks. Output only the raw recognized text."
 )
 USER_PROMPT = "Recognize this document page."
+
+# ---------------------------------------------------------------- summaries
+
+# A summary reads the first pages that actually carry text — enough for a
+# document profile, and it always fits the context window on this CPU.
+SUMMARY_PROFILE_PAGES = 3
+SUMMARY_MAX_CHARS = 12000
+
+SUMMARY_NUM_CTX = 8192
+# Reasoning models spend part of this budget on hidden thinking, so leave
+# room or their visible answer gets cut off.
+SUMMARY_NUM_PREDICT = 2048
+SUMMARY_TEMPERATURE = 0.2
+SUMMARY_STREAM_IDLE_TIMEOUT = 300
+
+# OCR-only models (matched by prefix) never appear in the summary dropdown.
+SUMMARY_EXCLUDE_MODELS = ("glm-ocr",)
+
+SUMMARY_SYSTEM_PROMPT = (
+    "You are a document analyst. You are given text extracted from the "
+    "first pages of a scanned document by OCR, so it may contain small "
+    "recognition errors. Answer only from that text — never invent facts. "
+    "Write in the same language as the document. Be concise and use "
+    "Markdown. Do not add greetings or remarks about your task."
+)
+
+# Ordered: the first entry is the default preset in the UI.
+SUMMARY_PRESETS = {
+    "profile": {
+        "label": "Document profile",
+        "prompt": (
+            "Profile this document. Use these Markdown headings, and skip "
+            "any heading the text does not support:\n"
+            "**Type** — what kind of document this is.\n"
+            "**Parties** — sender/issuer and recipient.\n"
+            "**Dates** — every date that matters.\n"
+            "**References** — invoice/case/order numbers, IDs.\n"
+            "**Key figures** — amounts, totals, quantities.\n"
+            "**Summary** — one short paragraph on what it says."
+        ),
+    },
+    "brief": {
+        "label": "Brief summary",
+        "prompt": "Summarize this document in at most five sentences.",
+    },
+    "bullets": {
+        "label": "Key points",
+        "prompt": (
+            "List the key points of this document as Markdown bullets, "
+            "most important first, at most eight bullets."
+        ),
+    },
+    "facts": {
+        "label": "Facts & figures",
+        "prompt": (
+            "Extract every concrete fact from this document — names, dates, "
+            "amounts, identifiers, addresses — as a Markdown table with "
+            "'Field' and 'Value' columns."
+        ),
+    },
+}
+DEFAULT_SUMMARY_PRESET = "profile"

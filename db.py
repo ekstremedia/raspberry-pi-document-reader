@@ -36,6 +36,30 @@ CREATE TABLE IF NOT EXISTS pages (
   text TEXT,
   PRIMARY KEY (doc_id, page_no)
 );
+CREATE TABLE IF NOT EXISTS summaries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  model TEXT NOT NULL,
+  preset TEXT NOT NULL,
+  instruction TEXT,
+  status TEXT NOT NULL DEFAULT 'queued'
+    CHECK (status IN ('queued','running','done','error')),
+  error TEXT,
+  text TEXT,
+  thinking TEXT,
+  source_pages TEXT,
+  source_chars INTEGER,
+  prompt_tokens INTEGER,
+  eval_tokens INTEGER,
+  total_ms INTEGER,
+  load_ms INTEGER,
+  prompt_ms INTEGER,
+  eval_ms INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_summaries_doc ON summaries(doc_id, id DESC);
 """
 
 
@@ -182,6 +206,135 @@ def reset_for_retry(doc_id: int, model: str | None = None) -> None:
             " model = COALESCE(?, model) WHERE id = ?",
             (model, doc_id),
         )
+
+
+# ------------------------------------------------------------- summaries
+
+
+def create_summary(doc_id: int, model: str, preset: str,
+                   instruction: str | None) -> int:
+    conn = get_conn()
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO summaries (doc_id, model, preset, instruction)"
+            " VALUES (?, ?, ?, ?)",
+            (doc_id, model, preset, instruction or None),
+        )
+    return cur.lastrowid
+
+
+def get_summary(summary_id: int) -> sqlite3.Row | None:
+    return get_conn().execute(
+        "SELECT * FROM summaries WHERE id = ?", (summary_id,)
+    ).fetchone()
+
+
+def list_summaries(doc_id: int) -> list[sqlite3.Row]:
+    return get_conn().execute(
+        "SELECT * FROM summaries WHERE doc_id = ? ORDER BY id DESC",
+        (doc_id,),
+    ).fetchall()
+
+
+def set_summary_running(summary_id: int, source_pages: str,
+                        source_chars: int) -> None:
+    conn = get_conn()
+    with conn:
+        conn.execute(
+            "UPDATE summaries SET status = 'running', error = NULL,"
+            " source_pages = ?, source_chars = ?,"
+            " started_at = datetime('now') WHERE id = ?",
+            (source_pages, source_chars, summary_id),
+        )
+
+
+def finish_summary(summary_id: int, text: str, thinking: str,
+                   stats: dict) -> None:
+    conn = get_conn()
+    with conn:
+        conn.execute(
+            "UPDATE summaries SET status = 'done', text = ?, thinking = ?,"
+            " prompt_tokens = ?, eval_tokens = ?, total_ms = ?, load_ms = ?,"
+            " prompt_ms = ?, eval_ms = ?, finished_at = datetime('now')"
+            " WHERE id = ?",
+            (text, thinking or None, stats.get("prompt_tokens"),
+             stats.get("eval_tokens"), stats.get("total_ms"),
+             stats.get("load_ms"), stats.get("prompt_ms"),
+             stats.get("eval_ms"), summary_id),
+        )
+
+
+def fail_summary(summary_id: int, error: str) -> None:
+    conn = get_conn()
+    with conn:
+        conn.execute(
+            "UPDATE summaries SET status = 'error', error = ?,"
+            " finished_at = datetime('now') WHERE id = ?",
+            (error, summary_id),
+        )
+
+
+def delete_summary(summary_id: int) -> None:
+    conn = get_conn()
+    with conn:
+        conn.execute("DELETE FROM summaries WHERE id = ?", (summary_id,))
+
+
+def has_active_summary(doc_id: int) -> bool:
+    row = get_conn().execute(
+        "SELECT 1 FROM summaries WHERE doc_id = ?"
+        " AND status IN ('queued','running') LIMIT 1",
+        (doc_id,),
+    ).fetchone()
+    return row is not None
+
+
+def profile_source(doc_id: int) -> tuple[str, list[int], int]:
+    """Text of the first pages that actually carry text.
+
+    Blank pages are skipped, so a scan whose first page is a cover sheet
+    still profiles from real content. Returns (text, page numbers, chars).
+    """
+    rows = get_conn().execute(
+        "SELECT page_no, text FROM pages WHERE doc_id = ?"
+        " AND text IS NOT NULL AND trim(text) <> '' ORDER BY page_no"
+        " LIMIT ?",
+        (doc_id, config.SUMMARY_PROFILE_PAGES),
+    ).fetchall()
+    parts: list[str] = []
+    pages: list[int] = []
+    used = 0
+    for row in rows:
+        remaining = config.SUMMARY_MAX_CHARS - used
+        if remaining <= 0:
+            break
+        text = row["text"].strip()[:remaining]
+        parts.append(f"--- Page {row['page_no']} ---\n{text}")
+        pages.append(row["page_no"])
+        used += len(text)
+    return "\n\n".join(parts), pages, used
+
+
+def requeue_stale_summaries() -> list[int]:
+    """Fail summaries left mid-flight by a crash/restart.
+
+    Unlike documents these are not re-queued: they are cheap to re-run and
+    the user picked the model deliberately, so an automatic retry after a
+    restart would be surprising.
+    """
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id FROM summaries WHERE status IN ('queued','running')"
+    ).fetchall()
+    ids = [row["id"] for row in rows]
+    with conn:
+        conn.execute(
+            "UPDATE summaries SET status = 'error',"
+            " error = 'Interrupted by a server restart',"
+            " finished_at = datetime('now')"
+            " WHERE status IN ('queued','running')"
+        )
+    return ids
 
 
 def requeue_stale() -> list[int]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import queue
 import shutil
+from datetime import datetime
 
 from flask import (
     Blueprint, Response, abort, jsonify, redirect, render_template,
@@ -15,6 +16,7 @@ from werkzeug.utils import secure_filename
 import config
 import db
 import ocr_service
+import summarizer
 import worker
 from events import broker
 
@@ -33,22 +35,37 @@ def index():
 
 @bp.get("/api/models")
 def api_models():
-    models = []
+    """OCR engines by default; ``?kind=text`` lists summary-capable models."""
+    if request.args.get("kind") == "text":
+        try:
+            models = summarizer.list_text_models()
+        except ocr_service.OCRServiceError:
+            models = []
+        for index, model in enumerate(models):
+            bits = [model["id"]]
+            if model["size_gb"]:
+                bits.append(f"{model['size_gb']} GB")
+            if model["thinking"]:
+                bits.append("reasoning")
+            model["label"] = " · ".join(bits)
+            model["default"] = index == 0
+        return jsonify({"models": models})
+
     try:
         models = ocr_service.list_models()
     except ocr_service.OCRServiceError:
-        pass
-    entries = [
-        {"id": m, "label": m + (" (default)" if m == config.DEFAULT_MODEL else ""),
-         "default": m == config.DEFAULT_MODEL}
-        for m in models
-    ]
+        models = []
+    entries = []
     if ocr_service.tesseract_available():
         entries.append({
             "id": config.TESSERACT_MODEL_ID,
-            "label": "Tesseract (fast, no tables)",
-            "default": False,
+            "label": "Tesseract — fast (no tables)",
         })
+    entries.extend({"id": m, "label": m} for m in models)
+    for entry in entries:
+        entry["default"] = entry["id"] == config.DEFAULT_MODEL
+        if entry["default"]:
+            entry["label"] += " (default)"
     return jsonify({"models": entries})
 
 
@@ -116,6 +133,25 @@ def _get_doc_or_404(doc_id: int):
     return doc
 
 
+def _elapsed(started: str | None, finished: str | None) -> str | None:
+    """Human OCR duration from the two SQLite UTC timestamps."""
+    if not started or not finished:
+        return None
+    fmt = "%Y-%m-%d %H:%M:%S"
+    try:
+        seconds = int((datetime.strptime(finished, fmt)
+                       - datetime.strptime(started, fmt)).total_seconds())
+    except ValueError:
+        return None
+    if seconds < 0:
+        return None
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min {seconds % 60} s"
+    return f"{seconds // 3600} h {(seconds % 3600) // 60} min"
+
+
 @bp.get("/doc/<int:doc_id>")
 def document(doc_id):
     doc = _get_doc_or_404(doc_id)
@@ -123,6 +159,10 @@ def document(doc_id):
     return render_template(
         "document.html", doc=doc, pages=db.get_pages(doc_id),
         queue_ahead=ahead,
+        ocr_elapsed=_elapsed(doc["started_at"], doc["finished_at"]),
+        presets=config.SUMMARY_PRESETS,
+        default_preset=config.DEFAULT_SUMMARY_PRESET,
+        profile_pages=config.SUMMARY_PROFILE_PAGES,
     )
 
 
@@ -146,8 +186,14 @@ def events(doc_id):
                         encoding="utf-8").splitlines()[-50:]
                 except OSError:
                     pass
+            live_summaries = (live or {}).get("summaries") or {}
             snapshot = {
                 "log_tail": log_tail,
+                "summaries": [
+                    dict(summarizer.summary_payload(row),
+                         live=live_summaries.get(row["id"]))
+                    for row in db.list_summaries(doc_id)
+                ],
                 "doc": {
                     "id": doc["id"],
                     "status": doc["status"],
@@ -165,7 +211,17 @@ def events(doc_id):
                                 if doc["status"] == "queued" else 0),
             }
             yield sse("snapshot", snapshot)
-            if doc["status"] in ("done", "error"):
+
+            def finished() -> bool:
+                # Keep streaming past a finished document while a summary
+                # is still queued or running against it.
+                row = db.get_document(doc_id)
+                if row is None:
+                    return True
+                return (row["status"] in ("done", "error")
+                        and not db.has_active_summary(doc_id))
+
+            if finished():
                 return
             while True:
                 try:
@@ -174,8 +230,11 @@ def events(doc_id):
                     yield ": ping\n\n"
                     continue
                 yield sse(kind, payload)
-                if kind in ("done", "error", "deleted"):
+                if kind == "deleted":
                     return
+                if kind in ("done", "error", "summary_done", "summary_error"):
+                    if finished():
+                        return
         finally:
             broker.unsubscribe(doc_id, q)
 
@@ -246,6 +305,96 @@ def result_md(doc_id):
     return send_file(
         path, mimetype="text/markdown", as_attachment=as_attachment,
         download_name=f"{stem}_extracted.md",
+    )
+
+
+# ------------------------------------------------------------- summaries
+
+
+@bp.get("/doc/<int:doc_id>/summaries")
+def summaries(doc_id):
+    _get_doc_or_404(doc_id)
+    live = broker.live_state(doc_id).get("summaries") or {}
+    return jsonify({"summaries": [
+        dict(summarizer.summary_payload(row), live=live.get(row["id"]))
+        for row in db.list_summaries(doc_id)
+    ]})
+
+
+@bp.post("/doc/<int:doc_id>/summarize")
+def summarize(doc_id):
+    _get_doc_or_404(doc_id)
+    payload = request.get_json(silent=True) or request.form
+    model = (payload.get("model") or "").strip()
+    preset = (payload.get("preset") or config.DEFAULT_SUMMARY_PRESET).strip()
+    instruction = (payload.get("instruction") or "").strip()
+
+    if not model:
+        return jsonify({"error": "Pick a model first."}), 400
+    if preset not in config.SUMMARY_PRESETS:
+        return jsonify({"error": f"Unknown summary style {preset!r}."}), 400
+    _, pages, _ = db.profile_source(doc_id)
+    if not pages:
+        return jsonify({
+            "error": "This document has no extracted text yet — "
+                     "run OCR first."
+        }), 409
+
+    summary_id = db.create_summary(doc_id, model, preset, instruction)
+    worker.enqueue_summary(summary_id)
+    row = db.get_summary(summary_id)
+    broker.publish(doc_id, "summary_status",
+                   {"id": summary_id, "status": "queued", "model": model})
+    return jsonify({"summary": summarizer.summary_payload(row)}), 201
+
+
+def _get_summary_or_404(doc_id: int, summary_id: int):
+    row = db.get_summary(summary_id)
+    if row is None or row["doc_id"] != doc_id:
+        abort(404)
+    return row
+
+
+@bp.post("/doc/<int:doc_id>/summary/<int:summary_id>/stop")
+def stop_summary(doc_id, summary_id):
+    row = _get_summary_or_404(doc_id, summary_id)
+    if row["status"] == "queued":
+        # Not picked up yet: the worker skips anything no longer 'queued'.
+        db.fail_summary(summary_id, "Stopped by user")
+        broker.publish(doc_id, "summary_error",
+                       {"id": summary_id, "message": "Stopped by user"})
+    elif row["status"] == "running":
+        worker.request_cancel_summary(summary_id)
+    return jsonify({"ok": True})
+
+
+@bp.post("/doc/<int:doc_id>/summary/<int:summary_id>/delete")
+def delete_summary(doc_id, summary_id):
+    row = _get_summary_or_404(doc_id, summary_id)
+    if row["status"] in ("queued", "running"):
+        worker.request_cancel_summary(summary_id)
+    db.delete_summary(summary_id)
+    return jsonify({"ok": True})
+
+
+@bp.get("/doc/<int:doc_id>/summary/<int:summary_id>.md")
+def summary_md(doc_id, summary_id):
+    doc = _get_doc_or_404(doc_id)
+    row = _get_summary_or_404(doc_id, summary_id)
+    if not row["text"]:
+        abort(404)
+    header = (
+        f"# {doc['original_name']} — {summarizer.summary_payload(row)['preset_label']}\n\n"
+        f"*Model: {row['model']} · pages {row['source_pages']} · "
+        f"{row['created_at']}*\n\n"
+    )
+    stem = doc["original_name"].rsplit(".", 1)[0]
+    safe_model = row["model"].replace(":", "-").replace("/", "-")
+    return Response(
+        header + row["text"] + "\n",
+        mimetype="text/markdown",
+        headers={"Content-Disposition":
+                 f'attachment; filename="{stem}_{safe_model}_summary.md"'},
     )
 
 

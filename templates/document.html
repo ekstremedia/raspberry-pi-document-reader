@@ -4,7 +4,7 @@
 <section class="doc-header">
   <div class="doc-header-left">
     <h1 class="doc-title" title="{{ doc.original_name }}">{{ doc.original_name }}</h1>
-    <p class="doc-sub">{{ doc.model }} · {{ doc.dpi }} dpi · uploaded {{ doc.created_at }}</p>
+    <p class="doc-sub">{{ doc.model }} · {{ doc.dpi }} dpi · uploaded {{ doc.created_at }}{% if ocr_elapsed %} · OCR took {{ ocr_elapsed }}{% endif %}</p>
   </div>
   <div class="doc-header-right">
     <span class="badge badge-{{ doc.status }}" id="doc-badge">{{ doc.status }}</span>
@@ -53,6 +53,35 @@
   </div>
 </section>
 
+<section class="panel summary-panel" id="summary-panel">
+  <div class="summary-head">
+    <h3>AI summary
+      <span class="summary-note">reads the first {{ profile_pages }} page{{ 's' if profile_pages != 1 }} that contain text</span>
+    </h3>
+    <div class="summary-controls">
+      <select id="summary-model" title="Local model">
+        <option value="">loading models…</option>
+      </select>
+      <select id="summary-preset" title="What to produce">
+        {% for pid, preset in presets.items() %}
+        <option value="{{ pid }}" {% if pid == default_preset %}selected{% endif %}>{{ preset.label }}</option>
+        {% endfor %}
+      </select>
+      <input type="text" id="summary-instruction" maxlength="300"
+             placeholder="Optional: ask something specific…">
+      <button class="btn btn-accent" type="button" id="summarize-btn">✨ Summarize</button>
+    </div>
+  </div>
+  <div class="error-box hidden" id="summary-error"></div>
+  <div class="summary-tabs hidden" id="summary-tabs"></div>
+  <div class="summary-body" id="summary-body">
+    <p class="summary-empty" id="summary-empty">
+      No summaries yet — pick a model and click Summarize. Run several models
+      to compare them side by side.
+    </p>
+  </div>
+</section>
+
 <section class="panel results-panel hidden" id="results-panel">
   <h3>Extracted text</h3>
   <div id="page-texts"></div>
@@ -86,6 +115,12 @@
      data-page-count="{{ doc.page_count or 0 }}"
      data-queue-ahead="{{ queue_ahead or 0 }}"
      data-models-url="{{ url_for('main.api_models') }}"
+     data-text-models-url="{{ url_for('main.api_models') }}?kind=text"
+     data-summaries-url="{{ url_for('main.summaries', doc_id=doc.id) }}"
+     data-summarize-url="{{ url_for('main.summarize', doc_id=doc.id) }}"
+     data-summary-url="{{ url_for('main.summary_md', doc_id=doc.id, summary_id=9999) }}"
+     data-summary-stop-url="{{ url_for('main.stop_summary', doc_id=doc.id, summary_id=9999) }}"
+     data-summary-delete-url="{{ url_for('main.delete_summary', doc_id=doc.id, summary_id=9999) }}"
      data-events-url="{{ url_for('main.events', doc_id=doc.id) }}"
      data-page-url="{{ url_for('main.page_image', doc_id=doc.id, page_no=9999) }}"
      data-thumb-url="{{ url_for('main.page_thumb', doc_id=doc.id, page_no=9999) }}"
