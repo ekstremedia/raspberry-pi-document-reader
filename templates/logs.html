@@ -64,14 +64,24 @@
     if (stick || lineCount <= 1) view.scrollTop = view.scrollHeight;
   }
 
+  // Stop polling once the log has been unchanged for a minute — the job
+  // has finished and this tab may stay open for hours.
+  let timer = null;
+  let lastSize = -1;
+  let idle = 0;
   function poll() {
     fetch(cfg.rawUrl, { cache: "no-store" })
       .then((r) => r.text())
-      .then(render)
+      .then((text) => {
+        idle = text.length === lastSize ? idle + 1 : 0;
+        lastSize = text.length;
+        render(text);
+        if (timer && idle >= 20) { clearInterval(timer); timer = null; }
+      })
       .catch(() => {});
   }
   poll();
-  if (cfg.active === "1") setInterval(poll, 3000);
+  if (cfg.active === "1") timer = setInterval(poll, 3000);
 })();
 </script>
 {% endblock %}

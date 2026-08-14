@@ -122,11 +122,14 @@ select {
 /* ---------- document list ---------- */
 .doc-rows { display: flex; flex-direction: column; gap: 10px; }
 .doc-row {
-  display: grid; grid-template-columns: 1fr auto auto auto auto;
-  align-items: center; gap: 16px;
+  display: flex; align-items: center; gap: 8px;
   background: var(--bg-raise); border: 1px solid var(--border);
   border-radius: var(--radius); padding: 14px 18px; color: var(--text);
   transition: transform .12s ease, border-color .12s ease;
+}
+.doc-link {
+  flex: 1; min-width: 0; display: grid; gap: 16px; align-items: center;
+  grid-template-columns: 1fr auto auto auto; color: var(--text);
 }
 .doc-row:hover { transform: translateY(-2px); border-color: var(--accent); }
 .doc-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -283,7 +286,7 @@ select {
   margin-top: 8px; padding: 10px 12px; border-radius: 10px;
   background: #0a0d13; border: 1px solid var(--border);
   max-height: 200px; overflow-y: auto; white-space: pre-wrap;
-  color: var(--text-dim); font-style: italic;
+  color: var(--text-dim);
   font: italic .78rem/1.6 ui-monospace, Menlo, Consolas, monospace;
 }
 .summary-text { font-size: .92rem; word-break: break-word; }

@@ -38,14 +38,16 @@
   {% endif %}
   <div class="doc-rows" id="doc-rows">
     {% for d in documents %}
-    <a class="doc-row" href="{{ url_for('main.document', doc_id=d.id) }}" data-id="{{ d.id }}"
-       data-delete-url="{{ url_for('main.delete', doc_id=d.id) }}">
-      <span class="doc-name" title="{{ d.original_name }}">{{ d.original_name }}</span>
-      <span class="doc-meta">{{ d.model }} · {{ d.created_at }}</span>
-      <span class="doc-pages" data-role="pages">{% if d.page_count %}{{ d.pages_done }}/{{ d.page_count }} pages{% endif %}</span>
-      <span class="badge badge-{{ d.status }}" data-role="badge">{{ d.status }}</span>
+    <div class="doc-row" data-id="{{ d.id }}"
+         data-delete-url="{{ url_for('main.delete', doc_id=d.id) }}">
+      <a class="doc-link" href="{{ url_for('main.document', doc_id=d.id) }}">
+        <span class="doc-name" title="{{ d.original_name }}">{{ d.original_name }}</span>
+        <span class="doc-meta">{{ d.model }} · {{ d.created_at }}</span>
+        <span class="doc-pages" data-role="pages">{% if d.page_count %}{{ d.pages_done }}/{{ d.page_count }} pages{% endif %}</span>
+        <span class="badge badge-{{ d.status }}" data-role="badge">{{ d.status }}</span>
+      </a>
       <button class="row-delete" data-role="delete" title="Delete document">✕</button>
-    </a>
+    </div>
     {% endfor %}
   </div>
 </section>

@@ -323,18 +323,16 @@ def requeue_stale_summaries() -> list[int]:
     restart would be surprising.
     """
     conn = get_conn()
-    rows = conn.execute(
-        "SELECT id FROM summaries WHERE status IN ('queued','running')"
-    ).fetchall()
-    ids = [row["id"] for row in rows]
     with conn:
-        conn.execute(
+        # One statement, so a summary created mid-sweep cannot be failed
+        # without its id coming back to the caller.
+        rows = conn.execute(
             "UPDATE summaries SET status = 'error',"
             " error = 'Interrupted by a server restart',"
             " finished_at = datetime('now')"
-            " WHERE status IN ('queued','running')"
-        )
-    return ids
+            " WHERE status IN ('queued','running') RETURNING id"
+        ).fetchall()
+    return [row["id"] for row in rows]
 
 
 def requeue_stale() -> list[int]:

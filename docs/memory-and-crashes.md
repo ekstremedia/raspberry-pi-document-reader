@@ -57,7 +57,7 @@ document profile (~900 prompt tokens), measured end to end including load.
 |---|---|---|---|---|---|
 | `glm-ocr:q8_0` | 1.6 GB | 1.9 GB | ~19 s | OCR only (~2–3 min/page) | — |
 | `qwen3:1.7b` | 1.4 GB | 2.4 GB | 46 s | 399 s (726 tokens, mostly thinking) | 2.4 |
-| `llama3.2:3b` | 2.0 GB | 3.4 GB | 27 s | **84 s** | 3.7 |
+| `llama3.2:3b` | 2.0 GB | 3.4 GB | 27 s | **83 s** | 4.1 |
 | `gemma3:4b` | 3.3 GB | 3.6 GB | 43 s | 110 s | 3.4 |
 | `qwen3.5:4b` | 3.4 GB | 3.9 GB | 44 s | — | — |
 | `llama3.1:8b` | 4.9 GB | **6.2 GB** | 61 s | 223 s | 1.8 |
@@ -80,7 +80,7 @@ called at the start of every Ollama job. It reads `client.ps()` and issues a
 `generate(..., keep_alive=0)` against every other resident model, which unloads
 it immediately. The eviction is logged per document:
 
-```
+```text
 [2026-08-14 15:54:23] Summary #5 [gemma3:4b]: Unloading llama3.2:3b to free memory...
 ```
 
@@ -107,8 +107,9 @@ sudo systemctl restart systemd-journald
 Verify with `journalctl --disk-usage`; after a crash, read the previous boot
 with `journalctl -b -1 -p err` and look for `Out of memory: Killed process`.
 
-**Recommended — one model at a time at the Ollama level**, belt-and-braces
-alongside the app's own eviction. Install the drop-in from `deploy/`:
+**Done — one model at a time at the Ollama level**, belt-and-braces alongside
+the app's own eviction. `deploy/install.sh` applies this automatically; to do
+it by hand:
 
 ```bash
 sudo install -Dm644 deploy/ollama-single-model.conf \

@@ -25,8 +25,8 @@ def list_text_models(url: str = config.OLLAMA_URL) -> list[dict]:
     Each entry carries the on-disk size: on this Pi it is the single best
     predictor of how long a summary will take, so the UI shows it.
     """
-    client = ollama.Client(host=url, timeout=config.MODEL_LIST_TIMEOUT)
     try:
+        client = ollama.Client(host=url, timeout=config.MODEL_LIST_TIMEOUT)
         listing = client.list().models
     except Exception as exc:
         raise OCRServiceError(
@@ -123,7 +123,7 @@ def _run(client: ollama.Client, model: str, messages: list[dict],
                  "temperature": config.SUMMARY_TEMPERATURE},
     )
     for chunk in stream:
-        ocr_service._check_cancel(cancelled)
+        ocr_service.check_cancel(cancelled)
         message = getattr(chunk, "message", None)
         think = getattr(message, "thinking", None) or ""
         if think:
@@ -161,7 +161,7 @@ def summarize(model: str, messages: list[dict], emit: EventCallback,
     except OCRServiceError:
         raise
     except Exception as exc:
-        ocr_service._check_cancel(cancelled)
+        ocr_service.check_cancel(cancelled)
         raise OCRServiceError(
             f"Summary failed with model {model!r}: {exc}") from exc
     if not text:

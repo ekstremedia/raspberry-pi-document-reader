@@ -4,9 +4,15 @@
   "use strict";
 
   const data = document.getElementById("doc-data").dataset;
-  const pageUrlT = data.pageUrl;
-  const thumbUrlT = data.thumbUrl;
-  const textUrlT = data.textUrl;
+  // Per-id URLs are built from the document URL rather than substituted
+  // into a template: a placeholder id can collide with a real one.
+  const docUrl = data.docUrl.replace(/\/$/, "");
+  const pageUrl = (n) => `${docUrl}/page/${n}.png`;
+  const thumbUrl = (n) => `${docUrl}/thumb/${n}.png`;
+  const textUrl = (n) => `${docUrl}/page/${n}/text`;
+  const summaryMdUrl = (id) => `${docUrl}/summary/${id}.md`;
+  const summaryStopUrl = (id) => `${docUrl}/summary/${id}/stop`;
+  const summaryDeleteUrl = (id) => `${docUrl}/summary/${id}/delete`;
 
   const badge = document.getElementById("doc-badge");
   const fill = document.getElementById("progress-fill");
@@ -92,7 +98,7 @@
         `<img alt="Page ${n}" loading="lazy"><span class="thumb-num">${n}</span><span class="thumb-state"></span>`;
       cell.addEventListener("click", () => {
         window.PageViewer.open(n, {
-          pageUrl: pageUrlT, textUrl: textUrlT, total: pageCount,
+          pageUrl: pageUrl, textUrl: textUrl, total: pageCount,
         });
       });
       thumbGrid.appendChild(cell);
@@ -104,7 +110,7 @@
     if (!cell) return;
     const img = cell.querySelector("img");
     if (!img.src) {
-      img.src = thumbUrlT.replace("9999", String(n)) + "?t=" + Date.now();
+      img.src = thumbUrl(n) + "?t=" + Date.now();
       img.onload = () => {
         img.classList.add("loaded");
         cell.classList.remove("placeholder");
@@ -216,13 +222,34 @@
     resultsPanel.classList.remove("hidden");
   }
 
-  function loadAllTexts() {
-    for (let n = 1; n <= pageCount; n++) {
-      fetch(textUrlT.replace("9999", String(n)))
+  // A 248-page document would otherwise fire 248 fetches at once and
+  // starve the SSE stream on this Pi; keep a few in flight instead.
+  const TEXT_FETCH_CONCURRENCY = 4;
+  const textQueue = [];
+  let textInFlight = 0;
+
+  function pumpTextQueue() {
+    while (textInFlight < TEXT_FETCH_CONCURRENCY && textQueue.length) {
+      const n = textQueue.shift();
+      textInFlight++;
+      fetch(textUrl(n))
         .then((r) => r.json())
-        .then((d) => { if (d.status === "done" || d.status === "empty") addPageText(n, d.status, d.text); })
-        .catch(() => {});
+        .then((d) => {
+          if (d.status === "done" || d.status === "empty")
+            addPageText(n, d.status, d.text);
+        })
+        .catch(() => {})
+        .finally(() => { textInFlight--; pumpTextQueue(); });
     }
+  }
+
+  function queuePageText(n) {
+    textQueue.push(n);
+    pumpTextQueue();
+  }
+
+  function loadAllTexts() {
+    for (let n = 1; n <= pageCount; n++) queuePageText(n);
   }
 
   // ---------- summaries ----------
@@ -376,17 +403,17 @@
       tickTimer = setInterval(tick, 1000);
       actions.appendChild(elapsed);
       actions.appendChild(actionBtn("■ Stop", "btn-danger-ghost", () =>
-        post(data.summaryStopUrl.replace("9999", row.id))));
+        post(summaryStopUrl(row.id))));
     } else if (row.status === "done") {
       const dl = document.createElement("a");
       dl.className = "btn btn-ghost";
-      dl.href = data.summaryUrl.replace("9999", row.id);
+      dl.href = summaryMdUrl(row.id);
       dl.textContent = "⬇ Markdown";
       actions.appendChild(dl);
     }
     actions.appendChild(actionBtn("🗑", "btn-danger-ghost", () => {
       if (!confirm("Delete this summary?")) return;
-      post(data.summaryDeleteUrl.replace("9999", row.id)).then(() => {
+      post(summaryDeleteUrl(row.id)).then(() => {
         summaries.delete(row.id);
         const rest = [...summaries.keys()].sort((a, b) => b - a);
         activeSummary = rest.length ? rest[0] : null;
@@ -545,11 +572,22 @@
   });
 
   // Streamed deltas land on the entry, and repaint only if it's on screen.
+  // Re-rendering Markdown on every token is quadratic in the summary
+  // length; coalesce into one repaint per frame like the OCR stream does.
+  let summaryFlush = false;
   function summaryDelta(id, field, text) {
     const entry = summaries.get(id);
     if (!entry) return;
     entry[field] += text;
-    if (id !== activeSummary) return;
+    if (id !== activeSummary || summaryFlush) return;
+    summaryFlush = true;
+    requestAnimationFrame(() => {
+      summaryFlush = false;
+      paintSummary(entry, field);
+    });
+  }
+
+  function paintSummary(entry, field) {
     if (field === "thinking") {
       const el = bodyEl.querySelector(".summary-thinking .think");
       if (el) { el.textContent = entry.thinking; return; }
@@ -582,12 +620,7 @@
     for (const p of s.pages) {
       if (p.status !== "pending") setThumb(p.page_no);
       setPageState(p.page_no, p.status);
-      if (p.has_text) {
-        fetch(textUrlT.replace("9999", String(p.page_no)))
-          .then((r) => r.json())
-          .then((d) => addPageText(p.page_no, d.status, d.text))
-          .catch(() => {});
-      }
+      if (p.has_text) queuePageText(p.page_no);
     }
     if (s.live) {
       if (s.live.phase) setProgress(s.live.phase, s.live.current, s.live.total);

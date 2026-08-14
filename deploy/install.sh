@@ -10,8 +10,20 @@ fi
 
 APP_DIR=/home/pi/PiDocumentReader
 
-echo "==> Installing Tesseract (fast OCR engine, Norwegian + English)"
-apt-get install -y tesseract-ocr tesseract-ocr-nor
+echo "==> Installing Apache and Tesseract (fast OCR engine, Norwegian + English)"
+apt-get update
+apt-get install -y apache2 tesseract-ocr tesseract-ocr-nor
+systemctl enable --now apache2
+
+echo "==> Limiting Ollama to one resident model (8 GB RAM budget)"
+if [[ -d /etc/systemd/system ]] && systemctl list-unit-files ollama.service &>/dev/null; then
+    install -Dm644 "$APP_DIR/deploy/ollama-single-model.conf" \
+        /etc/systemd/system/ollama.service.d/single-model.conf
+    systemctl daemon-reload
+    systemctl restart ollama
+else
+    echo "    (ollama.service not found — skipping)"
+fi
 
 echo "==> Installing systemd service"
 cp "$APP_DIR/deploy/pidocreader.service" /etc/systemd/system/pidocreader.service

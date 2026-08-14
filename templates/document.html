@@ -118,13 +118,8 @@
      data-text-models-url="{{ url_for('main.api_models') }}?kind=text"
      data-summaries-url="{{ url_for('main.summaries', doc_id=doc.id) }}"
      data-summarize-url="{{ url_for('main.summarize', doc_id=doc.id) }}"
-     data-summary-url="{{ url_for('main.summary_md', doc_id=doc.id, summary_id=9999) }}"
-     data-summary-stop-url="{{ url_for('main.stop_summary', doc_id=doc.id, summary_id=9999) }}"
-     data-summary-delete-url="{{ url_for('main.delete_summary', doc_id=doc.id, summary_id=9999) }}"
      data-events-url="{{ url_for('main.events', doc_id=doc.id) }}"
-     data-page-url="{{ url_for('main.page_image', doc_id=doc.id, page_no=9999) }}"
-     data-thumb-url="{{ url_for('main.page_thumb', doc_id=doc.id, page_no=9999) }}"
-     data-text-url="{{ url_for('main.page_text', doc_id=doc.id, page_no=9999) }}"></div>
+     data-doc-url="{{ url_for('main.document', doc_id=doc.id) }}"></div>
 {% endblock %}
 {% block scripts %}
 <script src="{{ url_for('static', filename='js/viewer.js') }}"></script>

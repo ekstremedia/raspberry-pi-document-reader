@@ -111,6 +111,10 @@ def _log_writer(doc_id: int):
 def _run() -> None:
     while True:
         kind, job_id = _queue.get()
+        # A cancel flag set while nothing was running would otherwise
+        # survive here and abort this job the moment it starts; a freshly
+        # dequeued job always begins uncancelled.
+        _clear_cancel((kind, job_id))
         try:
             # A Stop abandons its Ollama request rather than killing it;
             # let it drain before this job loads another model.

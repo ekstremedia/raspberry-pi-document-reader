@@ -32,9 +32,16 @@ class OCRCancelled(OCRServiceError):
     """The job was cancelled by the user mid-flight."""
 
 
-def _check_cancel(cancelled) -> None:
+def check_cancel(cancelled) -> None:
+    """Raise :class:`OCRCancelled` if the job has been stopped.
+
+    Public because the summary pipeline shares the same contract.
+    """
     if cancelled is not None and cancelled():
         raise OCRCancelled("Cancelled by user")
+
+
+_check_cancel = check_cancel
 
 
 def list_models(url: str = config.OLLAMA_URL) -> list[str]:
@@ -64,7 +71,11 @@ def unload_other_models(client: ollama.Client, keep: str,
     """
     try:
         loaded = [(getattr(m, "model", None) or "") for m in client.ps().models]
-    except Exception:
+    except Exception as exc:
+        # Eviction is what keeps this Pi from an OOM reboot; a silent
+        # failure here would remove the only warning before the crash.
+        if emit is not None:
+            emit("log", {"msg": f"Could not list resident models: {exc}"})
         return
     for name in loaded:
         if not name or name == keep:
@@ -73,16 +84,20 @@ def unload_other_models(client: ollama.Client, keep: str,
             emit("log", {"msg": f"Unloading {name} to free memory..."})
         try:
             client.generate(model=name, prompt="", keep_alive=0)
-        except Exception:
-            pass
+        except Exception as exc:
+            if emit is not None:
+                emit("log", {"msg": f"Could not unload {name}: {exc}"})
 
 
 def tesseract_available() -> bool:
     try:
-        subprocess.run(
+        # A non-zero exit means the binary is there but broken (a missing
+        # shared library, say); treat that as unavailable rather than
+        # failing later on the first page.
+        result = subprocess.run(
             ["tesseract", "--version"], capture_output=True, timeout=10
         )
-        return True
+        return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -372,7 +387,16 @@ def save_markdown_atomic(output_path: Path, content: str) -> None:
             tmp_path = Path(tmp_file.name)
             tmp_file.write(normalized)
             tmp_file.flush()
+            # This Pi does get unclean reboots under memory pressure. Without
+            # the fsyncs, result.md can survive one as an empty file while
+            # the database still says the document is done.
+            os.fsync(tmp_file.fileno())
         os.replace(tmp_path, output_path)
+        dir_fd = os.open(output_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     except Exception as exc:
         if tmp_path is not None:
             try:

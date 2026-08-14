@@ -33,7 +33,7 @@
 
   function show(page) {
     current = Math.min(total, Math.max(1, page));
-    img.src = pageUrl.replace("9999", String(current));
+    img.src = pageUrl(current);
     counter.textContent = current + " / " + total;
     document.getElementById("viewer-prev").disabled = current <= 1;
     document.getElementById("viewer-next").disabled = current >= total;
@@ -43,7 +43,7 @@
 
   function loadText() {
     textPane.textContent = "Loading…";
-    fetch(textUrl.replace("9999", String(current)))
+    fetch(textUrl(current))
       .then((r) => r.json())
       .then((d) => {
         textPane.textContent = d.text ||
@@ -111,10 +111,14 @@
     ty = e.clientY - startY;
     applyTransform();
   });
-  stage.addEventListener("pointerup", () => {
+  // pointercancel fires when the browser takes the pointer away; without
+  // this the image keeps following the cursor after the gesture ends.
+  const endPan = () => {
     panning = false;
     stage.classList.remove("panning");
-  });
+  };
+  stage.addEventListener("pointerup", endPan);
+  stage.addEventListener("pointercancel", endPan);
 
   // Click on the backdrop (outside the page image / text pane) closes the
   // viewer — but not the click that ends a pan drag.

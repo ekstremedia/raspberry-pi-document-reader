@@ -171,7 +171,7 @@ including model load:
 
 | Model | Total | Load | Output tokens | tok/s |
 |---|---|---|---|---|
-| `llama3.2:3b` | 83 s | 27 s | 103 | 3.7 |
+| `llama3.2:3b` | 83 s | 27 s | 105 | 4.1 |
 | `gemma3:4b` | 110 s | 43 s | 110 | 3.4 |
 | `llama3.1:8b` | 223 s | 61 s | 132 | 1.8 |
 | `qwen3:1.7b` | 399 s | 46 s | 726 (mostly thinking) | 2.4 |

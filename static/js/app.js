@@ -122,10 +122,12 @@
       /queued|rendering|ocr/.test(b.textContent)
     );
   }
+  let failures = 0;
   function refresh() {
     fetch(root + "api/docs")
       .then((r) => r.json())
       .then(({ documents }) => {
+        failures = 0;
         for (const d of documents) {
           const row = rows.querySelector(`.doc-row[data-id="${d.id}"]`);
           if (!row) continue;
@@ -137,7 +139,11 @@
         }
         if (anyActive()) setTimeout(refresh, 3000);
       })
-      .catch(() => setTimeout(refresh, 6000));
+      .catch(() => {
+        // Give up rather than polling a dead server forever.
+        failures += 1;
+        if (failures < 5 && anyActive()) setTimeout(refresh, 6000);
+      });
   }
   if (rows && anyActive()) setTimeout(refresh, 3000);
 })();
