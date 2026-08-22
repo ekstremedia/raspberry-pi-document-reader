@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="upload-card" id="upload-card">
+  <form id="upload-form" action="{{ url_for('main.upload') }}" method="post" enctype="multipart/form-data">
+    <div class="dropzone" id="dropzone" tabindex="0">
+      <div class="dropzone-inner">
+        <div class="dropzone-icon">⬆️</div>
+        <p class="dropzone-title">Drop a PDF or image here</p>
+        <p class="dropzone-sub">or <button type="button" class="linklike" id="browse-btn">browse files</button> · pdf, png, jpg, webp</p>
+      </div>
+      <input type="file" id="file-input" name="file" accept=".pdf,.png,.jpg,.jpeg,.webp" hidden>
+    </div>
+    <div class="upload-options">
+      <label>Model
+        <select name="model" id="model-select">
+          <option value="">loading models…</option>
+        </select>
+      </label>
+      <label>Render DPI
+        <select name="dpi" id="dpi-select">
+          {% for dpi in dpi_options %}
+          <option value="{{ dpi }}" {% if dpi == default_dpi %}selected{% endif %}>{{ dpi }}</option>
+          {% endfor %}
+        </select>
+      </label>
+    </div>
+    <div class="upload-progress hidden" id="upload-progress">
+      <div class="bar"><div class="bar-fill" id="upload-bar-fill"></div></div>
+      <span class="bar-label" id="upload-bar-label">Uploading… 0%</span>
+    </div>
+  </form>
+</section>
+
+<section class="doc-list">
+  <h2>Documents</h2>
+  {% if not documents %}
+  <p class="empty-hint" id="empty-hint">No documents yet — upload one above to get started.</p>
+  {% endif %}
+  <div class="doc-rows" id="doc-rows">
+    {% for d in documents %}
+    <div class="doc-row" data-id="{{ d.id }}"
+         data-delete-url="{{ url_for('main.delete', doc_id=d.id) }}">
+      <a class="doc-link" href="{{ url_for('main.document', doc_id=d.id) }}">
+        <span class="doc-name" title="{{ d.original_name }}">{{ d.original_name }}</span>
+        <span class="doc-meta">{{ d.model }} · {{ d.created_at }}</span>
+        <span class="doc-pages" data-role="pages">{% if d.page_count %}{{ d.pages_done }}/{{ d.page_count }} pages{% endif %}</span>
+        <span class="badge badge-{{ d.status }}" data-role="badge">{{ d.status }}</span>
+      </a>
+      <button class="row-delete" data-role="delete" title="Delete document">✕</button>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+{% endblock %}

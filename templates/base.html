@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>{% block title %}Pi Document Reader{% endblock %}</title>
+{# Paint the dark background before the stylesheet loads — prevents the
+   white flash on navigation. #}
+<style>html { background: #0b0e14; }</style>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📄</text></svg>">
+</head>
+<body data-root="{{ url_for('main.index') }}">
+<header class="topbar">
+  <a class="brand" href="{{ url_for('main.index') }}">
+    <span class="brand-icon">📄</span>
+    <span class="brand-name">Pi Document Reader</span>
+  </a>
+  <span class="brand-sub">local OCR · Raspberry Pi 5</span>
+</header>
+<main class="container">
+{% block content %}{% endblock %}
+</main>
+{% block scripts %}{% endblock %}
+</body>
+</html>

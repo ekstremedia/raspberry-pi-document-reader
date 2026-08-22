@@ -1,0 +1,7 @@
+# Upper bounds keep a rebuild on this Pi reproducible: a new major of
+# pymupdf or the ollama client would change APIs this app depends on.
+flask>=3.1,<4
+gunicorn>=23,<24
+pymupdf>=1.26,<2
+pillow>=11,<12
+ollama>=0.4.0,<1

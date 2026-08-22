@@ -1,0 +1,127 @@
+{% extends "base.html" %}
+{% block title %}{{ doc.original_name }} · Pi Document Reader{% endblock %}
+{% block content %}
+<section class="doc-header">
+  <div class="doc-header-left">
+    <h1 class="doc-title" title="{{ doc.original_name }}">{{ doc.original_name }}</h1>
+    <p class="doc-sub">{{ doc.model }} · {{ doc.dpi }} dpi · uploaded {{ doc.created_at }}{% if ocr_elapsed %} · OCR took {{ ocr_elapsed }}{% endif %}</p>
+  </div>
+  <div class="doc-header-right">
+    <span class="badge badge-{{ doc.status }}" id="doc-badge">{{ doc.status }}</span>
+    <a class="btn btn-ghost" href="{{ url_for('main.doc_log', doc_id=doc.id) }}" target="_blank">📜 Logs</a>
+    <a class="btn btn-ghost hidden" id="download-btn"
+       href="{{ url_for('main.result_md', doc_id=doc.id) }}?download=1">⬇ Markdown</a>
+    <form method="post" action="{{ url_for('main.retry', doc_id=doc.id) }}" class="inline-form retry-form hidden" id="retry-form">
+      <select name="model" id="retry-model" title="Model for retry">
+        <option value="">same model</option>
+      </select>
+      <button class="btn btn-ghost" type="submit">↻ Retry</button>
+    </form>
+    <form method="post" action="{{ url_for('main.stop', doc_id=doc.id) }}" class="inline-form"
+          onsubmit="return confirm('Stop processing this document?')">
+      <button class="btn btn-danger-ghost hidden" id="stop-btn" type="submit">■ Stop</button>
+    </form>
+    <form method="post" action="{{ url_for('main.delete', doc_id=doc.id) }}" class="inline-form"
+          onsubmit="return confirm('Delete this document and its results?')">
+      <button class="btn btn-danger-ghost" id="delete-btn" type="submit">🗑 Delete</button>
+    </form>
+  </div>
+</section>
+
+<section class="progress-card" id="progress-card">
+  <div class="phase-track" id="phase-track">
+    <div class="phase" data-phase="upload"><span class="phase-dot"></span>Upload</div>
+    <div class="phase" data-phase="render"><span class="phase-dot"></span><span class="phase-label" id="phase-render-label">Render</span></div>
+    <div class="phase" data-phase="ocr"><span class="phase-dot"></span><span class="phase-label" id="phase-ocr-label">OCR</span></div>
+    <div class="phase" data-phase="done"><span class="phase-dot"></span>Done</div>
+  </div>
+  <div class="bar big"><div class="bar-fill" id="progress-fill"></div></div>
+  <div class="progress-caption" id="progress-caption">Waiting…</div>
+  <div class="error-box hidden" id="error-box"></div>
+</section>
+
+<section class="live-grid">
+  <div class="panel">
+    <h3>Pages</h3>
+    <div class="thumb-grid" id="thumb-grid"></div>
+  </div>
+  <div class="panel">
+    <h3 id="stream-title">Live text</h3>
+    <div class="stream-pane" id="stream-pane"><span class="stream-hint" id="stream-hint">Recognized text will stream here, word by word, once OCR starts.</span><span class="caret" id="caret"></span></div>
+    <h3>Activity</h3>
+    <div class="log-pane" id="log-pane"></div>
+  </div>
+</section>
+
+<section class="panel summary-panel" id="summary-panel">
+  <div class="summary-head">
+    <h3>AI summary
+      <span class="summary-note">reads the first {{ profile_pages }} page{{ 's' if profile_pages != 1 }} that contain text</span>
+    </h3>
+    <div class="summary-controls">
+      <select id="summary-model" title="Local model">
+        <option value="">loading models…</option>
+      </select>
+      <select id="summary-preset" title="What to produce">
+        {% for pid, preset in presets.items() %}
+        <option value="{{ pid }}" {% if pid == default_preset %}selected{% endif %}>{{ preset.label }}</option>
+        {% endfor %}
+      </select>
+      <input type="text" id="summary-instruction" maxlength="300"
+             placeholder="Optional: ask something specific…">
+      <button class="btn btn-accent" type="button" id="summarize-btn">✨ Summarize</button>
+    </div>
+  </div>
+  <div class="error-box hidden" id="summary-error"></div>
+  <div class="summary-tabs hidden" id="summary-tabs"></div>
+  <div class="summary-body" id="summary-body">
+    <p class="summary-empty" id="summary-empty">
+      No summaries yet — pick a model and click Summarize. Run several models
+      to compare them side by side.
+    </p>
+  </div>
+</section>
+
+<section class="panel results-panel hidden" id="results-panel">
+  <h3>Extracted text</h3>
+  <div id="page-texts"></div>
+</section>
+
+<div class="viewer hidden" id="viewer" aria-modal="true" role="dialog">
+  <div class="viewer-topbar">
+    <span class="viewer-counter" id="viewer-counter">1 / 1</span>
+    <div class="viewer-actions">
+      <button class="btn btn-ghost" id="viewer-text-toggle">Text</button>
+      <button class="btn btn-ghost" id="viewer-zoom-out">−</button>
+      <button class="btn btn-ghost" id="viewer-zoom-reset">100%</button>
+      <button class="btn btn-ghost" id="viewer-zoom-in">+</button>
+      <button class="btn btn-ghost" id="viewer-close">✕</button>
+    </div>
+  </div>
+  <button class="viewer-nav prev" id="viewer-prev">‹</button>
+  <div class="viewer-body" id="viewer-body">
+    <div class="viewer-stage" id="viewer-stage">
+      <img class="viewer-img" id="viewer-img" alt="Document page">
+    </div>
+    <div class="viewer-textpane hidden" id="viewer-textpane"></div>
+  </div>
+  <button class="viewer-nav next" id="viewer-next">›</button>
+</div>
+
+<div id="doc-data" hidden
+     data-doc-id="{{ doc.id }}"
+     data-status="{{ doc.status }}"
+     data-error="{{ doc.error or '' }}"
+     data-page-count="{{ doc.page_count or 0 }}"
+     data-queue-ahead="{{ queue_ahead or 0 }}"
+     data-models-url="{{ url_for('main.api_models') }}"
+     data-text-models-url="{{ url_for('main.api_models') }}?kind=text"
+     data-summaries-url="{{ url_for('main.summaries', doc_id=doc.id) }}"
+     data-summarize-url="{{ url_for('main.summarize', doc_id=doc.id) }}"
+     data-events-url="{{ url_for('main.events', doc_id=doc.id) }}"
+     data-doc-url="{{ url_for('main.document', doc_id=doc.id) }}"></div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/viewer.js') }}"></script>
+<script src="{{ url_for('static', filename='js/document.js') }}"></script>
+{% endblock %}

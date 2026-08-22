@@ -1,0 +1,12 @@
+# User documents and extracted results — never commit these
+storage/
+documents.db
+documents.db-*
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Logs and scratch
+*.log
