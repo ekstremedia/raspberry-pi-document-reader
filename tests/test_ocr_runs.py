@@ -53,28 +53,6 @@ def test_set_page_text_and_get_pages_roundtrip(fresh_db):
     assert chars == len("hello")
 
 
-def test_reset_for_retry_reuses_same_run(fresh_db):
-    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
-    db.set_page_count(doc_id, 1)
-    db.set_page_text(doc_id, 1, "done", "hello")
-    db.set_status(doc_id, "done")
-    first_run_id = db.get_document(doc_id)["active_run_id"]
-
-    db.reset_for_retry(doc_id, "ollama-model")
-    doc = db.get_document(doc_id)
-    assert doc["active_run_id"] == first_run_id  # destructive: same run
-    assert doc["model"] == "ollama-model"
-
-    run = db.get_ocr_run(first_run_id)
-    assert run["status"] == "queued"
-    assert run["engine"] == "ollama"
-    assert run["model"] == "ollama-model"
-
-    page = db.get_page(doc_id, 1)
-    assert page["status"] == "pending"
-    assert page["text"] is None
-
-
 def test_delete_ocr_run_reassigns_active_run(fresh_db):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
 
@@ -142,24 +120,6 @@ def test_list_documents_pages_done_reads_active_run(fresh_db):
     assert rows[doc_id]["pages_done"] == 2
 
 
-def test_requeue_stale_resets_active_run_pending_pages(fresh_db):
-    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
-    db.set_status(doc_id, "rendering")
-    db.set_page_count(doc_id, 2)
-    db.set_page_text(doc_id, 1, "done", "hello")
-    # page 2 stays pending, as if the process crashed mid-document.
-    db.set_status(doc_id, "ocr")
-
-    ids = db.requeue_stale()
-    assert ids == [doc_id]
-    assert db.get_document(doc_id)["status"] == "queued"
-    page1 = db.get_page(doc_id, 1)
-    assert page1["status"] == "done"
-    assert page1["text"] == "hello"
-    page2 = db.get_page(doc_id, 2)
-    assert page2["status"] == "pending"
-
-
 def test_setters_noop_on_nonexistent_document(fresh_db):
     """v0 semantics: these were silent no-ops for a doc_id that never
     existed; _ensure_active_run must not raise (F4)."""
@@ -167,7 +127,6 @@ def test_setters_noop_on_nonexistent_document(fresh_db):
     db.set_page_count(999, 3)
     db.set_page_status(999, 1, "done")
     db.set_page_text(999, 1, "done", "x")
-    db.reset_for_retry(999, "some-model")
     assert db.get_document(999) is None
     assert db.get_pages(999) == []
 
@@ -254,3 +213,176 @@ def test_run_lifecycle_persists_metrics(fresh_db):
     assert failed["status"] == "error"
     assert failed["error"] == "boom"
     assert failed["finished_at"] is not None
+
+
+def test_create_ocr_run_and_activate_leaves_prior_run_untouched(fresh_db):
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    run1 = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.set_page_count(doc_id, 1)
+    db.set_page_text(doc_id, 1, "done", "first attempt")
+    db.finish_ocr_run(run1, total_ms=100)
+    db.set_document_status(doc_id, "done")
+
+    run2 = db.create_ocr_run_and_activate(
+        doc_id, "ollama", "qwen3:1.7b", 150, None)
+    doc = db.get_document(doc_id)
+    assert doc["active_run_id"] == run2
+    assert doc["status"] == "queued"
+    assert doc["error"] is None
+    assert doc["model"] == "qwen3:1.7b"
+
+    # The previous run's row and its page text are untouched.
+    run1_row = db.get_ocr_run(run1)
+    assert run1_row["status"] == "done"
+    old_page = db.get_conn().execute(
+        "SELECT text FROM run_pages WHERE run_id = ? AND page_no = 1",
+        (run1,),
+    ).fetchone()
+    assert old_page["text"] == "first attempt"
+
+    run2_row = db.get_ocr_run(run2)
+    assert run2_row["status"] == "queued"
+    assert run2_row["engine"] == "ollama"
+
+
+def test_requeue_stale_runs_fails_inflight_and_returns_queued(fresh_db):
+    doc_a = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    run_a = db.create_ocr_run_and_activate(
+        doc_a, "tesseract", "tesseract", 150, "nor+eng")
+
+    doc_b = db.create_document("b.pdf", ".pdf", "tesseract", 150)
+    run_b = db.create_ocr_run_and_activate(
+        doc_b, "tesseract", "tesseract", 150, "nor+eng")
+    db.set_run_status(run_b, "rendering")
+    db.set_document_status(doc_b, "rendering")
+
+    doc_c = db.create_document("c.pdf", ".pdf", "tesseract", 150)
+    run_c = db.create_ocr_run_and_activate(
+        doc_c, "tesseract", "tesseract", 150, "nor+eng")
+    db.set_run_status(run_c, "ocr")
+    db.set_document_status(doc_c, "ocr")
+
+    doc_d = db.create_document("d.pdf", ".pdf", "tesseract", 150)
+    run_d = db.create_ocr_run_and_activate(
+        doc_d, "tesseract", "tesseract", 150, "nor+eng")
+    db.finish_ocr_run(run_d)
+    db.set_document_status(doc_d, "done")
+
+    queued_ids = db.requeue_stale_runs()
+    assert queued_ids == [run_a]
+    assert db.get_ocr_run(run_a)["status"] == "queued"
+
+    run_b_row = db.get_ocr_run(run_b)
+    assert run_b_row["status"] == "error"
+    assert run_b_row["error"] == "Interrupted by a server restart"
+    assert db.get_document(doc_b)["status"] == "error"
+
+    run_c_row = db.get_ocr_run(run_c)
+    assert run_c_row["status"] == "error"
+    assert db.get_document(doc_c)["status"] == "error"
+
+    assert db.get_ocr_run(run_d)["status"] == "done"
+    assert db.get_document(doc_d)["status"] == "done"
+
+
+def test_create_ocr_run_and_activate_allows_first_run_on_fresh_document(fresh_db):
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    assert run_id is not None
+    assert db.get_document(doc_id)["active_run_id"] == run_id
+
+
+def test_create_ocr_run_and_activate_returns_none_while_processing(fresh_db):
+    """finding 1(a): a second concurrent new-run request against a
+    document that isn't done/error must not create an orphaned run or
+    move active_run_id — the atomic guard inside the same transaction is
+    what a prior route-level status check alone cannot provide."""
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    run1 = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.set_run_status(run1, "rendering")
+    db.set_document_status(doc_id, "rendering")
+
+    result = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    assert result is None
+
+    runs = db.list_ocr_runs(doc_id)
+    assert len(runs) == 1
+    assert runs[0]["id"] == run1
+    assert runs[0]["status"] == "rendering"
+    assert db.get_document(doc_id)["active_run_id"] == run1
+
+
+def test_reactivate_best_run_moves_pointer_to_newest_done_run(fresh_db):
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    good_run = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.set_page_count(doc_id, 1)
+    db.set_page_text(doc_id, 1, "done", "good text")
+    db.finish_ocr_run(good_run)
+    db.set_document_status(doc_id, "done")
+
+    failed_run = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.fail_ocr_run(failed_run, "boom")
+    db.set_document_status(doc_id, "error", "boom")
+    assert db.get_document(doc_id)["active_run_id"] == failed_run
+
+    db.reactivate_best_run(doc_id)
+    doc = db.get_document(doc_id)
+    assert doc["active_run_id"] == good_run
+    # error message stays — the badge still shows the failure — only the
+    # pointer (and therefore pages_done/profile_source/text view) moves.
+    assert doc["status"] == "error"
+    assert doc["error"] == "boom"
+
+    page = db.get_page(doc_id, 1)
+    assert page["text"] == "good text"
+
+
+def test_reactivate_best_run_noop_when_no_done_run_exists(fresh_db):
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    failed_run = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.fail_ocr_run(failed_run, "boom")
+    db.set_document_status(doc_id, "error", "boom")
+
+    db.reactivate_best_run(doc_id)
+    assert db.get_document(doc_id)["active_run_id"] == failed_run
+
+
+def test_requeue_stale_runs_sweeps_documents_with_no_run_or_stale_pointer(fresh_db):
+    """finding 4: a document stuck non-terminal with no run at all (a
+    crash between create_document and create_ocr_run_and_activate — two
+    separate transactions) or whose active_run_id already points at a
+    terminal run must be swept too, or it stays 'queued' forever with
+    nothing to ever pick it up."""
+    doc_no_run = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    assert db.get_document(doc_no_run)["active_run_id"] is None
+
+    doc_stale_pointer = db.create_document("b.pdf", ".pdf", "tesseract", 150)
+    run_b = db.create_ocr_run_and_activate(
+        doc_stale_pointer, "tesseract", "tesseract", 150, "nor+eng")
+    db.finish_ocr_run(run_b)
+    conn = db.get_conn()
+    with conn:
+        conn.execute(
+            "UPDATE documents SET status = 'rendering' WHERE id = ?",
+            (doc_stale_pointer,),
+        )
+
+    queued_ids = db.requeue_stale_runs()
+    assert queued_ids == []
+
+    doc1 = db.get_document(doc_no_run)
+    assert doc1["status"] == "error"
+    assert doc1["error"] == "Interrupted by a server restart"
+
+    doc2 = db.get_document(doc_stale_pointer)
+    assert doc2["status"] == "error"
+    assert doc2["error"] == "Interrupted by a server restart"
+    # The run itself (already 'done') is untouched by the doc-level sweep.
+    assert db.get_ocr_run(run_b)["status"] == "done"

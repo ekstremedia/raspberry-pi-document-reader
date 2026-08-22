@@ -11,7 +11,7 @@
     <a class="btn btn-ghost" href="{{ url_for('main.doc_log', doc_id=doc.id) }}" target="_blank">📜 Logs</a>
     <a class="btn btn-ghost hidden" id="download-btn"
        href="{{ url_for('main.result_md', doc_id=doc.id) }}?download=1">⬇ Markdown</a>
-    <form method="post" action="{{ url_for('main.retry', doc_id=doc.id) }}" class="inline-form retry-form hidden" id="retry-form">
+    <form method="post" action="{{ url_for('main.new_run', doc_id=doc.id) }}" class="inline-form retry-form hidden" id="retry-form">
       <select name="model" id="retry-model" title="Model for retry">
         <option value="">same model</option>
       </select>

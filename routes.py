@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import shutil
 from datetime import datetime
 
@@ -106,19 +107,29 @@ def upload():
         supported = ", ".join(sorted(config.SUPPORTED_EXTENSIONS))
         return fail(f"Unsupported file type {ext!r}. Supported: {supported}")
 
-    model = request.form.get("model") or config.DEFAULT_MODEL
+    model = request.form.get("model") or db.effective_default_model()
     try:
-        dpi = int(request.form.get("dpi") or config.DEFAULT_DPI)
+        dpi = int(request.form.get("dpi") or db.effective_default_dpi())
     except ValueError:
-        dpi = config.DEFAULT_DPI
+        dpi = db.effective_default_dpi()
     if dpi not in config.DPI_OPTIONS:
-        dpi = config.DEFAULT_DPI
+        dpi = db.effective_default_dpi()
 
     doc_id = db.create_document(name, ext, model, dpi)
     base = worker.doc_dir(doc_id)
     base.mkdir(parents=True, exist_ok=True)
     file.save(base / f"original{ext}")
-    worker.enqueue(doc_id)
+
+    engine = "tesseract" if model == config.TESSERACT_MODEL_ID else "ollama"
+    langs = db.effective_tesseract_langs() if engine == "tesseract" else None
+    run_id = db.create_ocr_run_and_activate(doc_id, engine, model, dpi, langs)
+    if run_id is None:
+        # doc_id is freshly minted above and unreachable by any other
+        # request until this one returns, so this should be unreachable
+        # in practice; guard anyway rather than enqueue a run that was
+        # never actually activated.
+        return fail("Could not start this document — please try again.", 500)
+    worker.enqueue_run(run_id)
 
     if _wants_json():
         return jsonify({"id": doc_id,
@@ -194,6 +205,7 @@ def events(doc_id):
                          live=live_summaries.get(row["id"]))
                     for row in db.list_summaries(doc_id)
                 ],
+                "runs": [dict(row) for row in db.list_ocr_runs(doc_id)],
                 "doc": {
                     "id": doc["id"],
                     "status": doc["status"],
@@ -398,34 +410,95 @@ def summary_md(doc_id, summary_id):
     )
 
 
-@bp.post("/doc/<int:doc_id>/retry")
-def retry(doc_id):
+_STILL_PROCESSING = "Document is still processing — stop it first."
+# Tesseract langs argv whitelist ("nor+eng", "eng"): no shell is involved
+# so this isn't an injection risk, but a typo'd or hostile value would
+# otherwise reach `tesseract -l <value>` unexamined.
+_LANGS_RE = re.compile(r"^[A-Za-z0-9+_-]+$")
+
+
+def _conflict(doc_id, message):
+    """409 for new_run — JSON body for JSON callers, matching upload()'s
+    _wants_json() convention instead of abort()'s HTML page."""
+    if _wants_json():
+        return jsonify({"error": message}), 409
+    abort(409, message)
+
+
+@bp.post("/doc/<int:doc_id>/runs")
+def new_run(doc_id):
+    """Start a fresh, independent OCR attempt on this document.
+
+    Replaces the old destructive retry (which reset and reused a single
+    run): every call inserts a brand-new ``ocr_runs`` row and moves
+    ``active_run_id`` to it, so earlier runs and their recognized text
+    are never touched.
+    """
     doc = _get_doc_or_404(doc_id)
     if doc["status"] not in ("done", "error"):
-        abort(409, "Document is still processing — stop it first.")
-    db.reset_for_retry(doc_id, request.form.get("model") or None)
-    worker.enqueue(doc_id)
+        return _conflict(doc_id, _STILL_PROCESSING)
+    payload = request.get_json(silent=True) or request.form
+    model = (payload.get("model") or "").strip() or doc["model"]
+
+    dpi_raw = payload.get("dpi")
+    if dpi_raw not in (None, ""):
+        try:
+            dpi = int(dpi_raw)
+        except (TypeError, ValueError):
+            dpi = doc["dpi"]
+        if dpi not in config.DPI_OPTIONS:
+            dpi = doc["dpi"]
+    else:
+        dpi = doc["dpi"]
+
+    engine = "tesseract" if model == config.TESSERACT_MODEL_ID else "ollama"
+    langs_raw = (payload.get("langs") or "").strip()
+    default_langs = db.effective_tesseract_langs() if engine == "tesseract" else None
+    langs = langs_raw if langs_raw and _LANGS_RE.match(langs_raw) else default_langs
+
+    # Conditioned atomically on the document still being done/error inside
+    # create_ocr_run_and_activate — the check above is only a fast path
+    # for the common case; a None here means someone else's concurrent
+    # request already won (finding 1).
+    run_id = db.create_ocr_run_and_activate(doc_id, engine, model, dpi, langs)
+    if run_id is None:
+        return _conflict(doc_id, _STILL_PROCESSING)
+    worker.enqueue_run(run_id)
+    broker.publish(doc_id, "status", {"status": "queued", "run_id": run_id})
+
+    if _wants_json():
+        return jsonify({"run": dict(db.get_ocr_run(run_id))}), 201
     return redirect(url_for("main.document", doc_id=doc_id), code=303)
 
 
 @bp.post("/doc/<int:doc_id>/stop")
 def stop(doc_id):
     doc = _get_doc_or_404(doc_id)
+    run_id = doc["active_run_id"]
     if doc["status"] == "queued":
         # Not picked up yet: mark terminal directly; the worker skips
         # anything no longer 'queued' when it pops the id.
-        db.set_status(doc_id, "error", "Stopped by user")
-        broker.publish(doc_id, "error", {"message": "Stopped by user"})
+        if run_id is not None:
+            db.set_run_status(run_id, "cancelled", "Stopped by user")
+        db.set_document_status(doc_id, "error", "Stopped by user")
+        # A queued-then-stopped run never produced anything; if this
+        # document has an earlier successful run, show that again rather
+        # than leaving active_run_id stuck on the one just cancelled
+        # (finding 2).
+        db.reactivate_best_run(doc_id)
+        broker.publish(doc_id, "error",
+                       {"message": "Stopped by user", "run_id": run_id})
     elif doc["status"] in ("rendering", "ocr"):
-        worker.request_cancel(doc_id)
+        if run_id is not None:
+            worker.request_cancel_run(run_id)
     return redirect(url_for("main.document", doc_id=doc_id), code=303)
 
 
 @bp.post("/doc/<int:doc_id>/delete")
 def delete(doc_id):
     doc = _get_doc_or_404(doc_id)
-    if doc["status"] in ("rendering", "ocr"):
-        worker.request_cancel(doc_id)
+    if doc["status"] in ("rendering", "ocr") and doc["active_run_id"] is not None:
+        worker.request_cancel_run(doc["active_run_id"])
     db.delete_document(doc_id)
     shutil.rmtree(worker.doc_dir(doc_id), ignore_errors=True)
     broker.publish(doc_id, "deleted", {})

@@ -62,7 +62,7 @@ class EventBroker:
                 return
             if state.get("summaries"):
                 for key in ("phase", "current", "total", "partial_page",
-                            "partial_text", "partial_thinking"):
+                            "partial_text", "partial_thinking", "run_id"):
                     state[key] = _BLANK[key]
             else:
                 self._live.pop(doc_id, None)
@@ -72,6 +72,11 @@ class EventBroker:
         if kind.startswith("summary_"):
             self._update_summary(state, kind, payload)
             return
+        if "run_id" in payload:
+            # Additive: lets a reconnecting client (and a future runs UI)
+            # know which ocr_runs row the rest of this live state belongs
+            # to, without changing how any existing field is interpreted.
+            state["run_id"] = payload["run_id"]
         if kind == "progress":
             state["phase"] = payload.get("phase")
             state["current"] = payload.get("current", 0)
@@ -121,6 +126,6 @@ class EventBroker:
 
 
 _BLANK = {"phase": None, "current": 0, "total": 0, "partial_page": None,
-          "partial_text": "", "partial_thinking": ""}
+          "partial_text": "", "partial_thinking": "", "run_id": None}
 
 broker = EventBroker()

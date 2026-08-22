@@ -1,15 +1,16 @@
-"""Single background OCR worker: FIFO queue of document ids.
+"""Single background OCR worker: FIFO queue of run/summary ids.
 
-One document processes at a time — the OCR model saturates all four Pi
-cores, so concurrency would only slow every job down. State transitions
-and page texts are persisted to SQLite as they happen; live events fan
-out through the EventBroker for SSE clients.
+One job processes at a time — the OCR model saturates all four Pi cores,
+so concurrency would only slow every job down. State transitions and page
+texts are persisted to SQLite as they happen; live events fan out through
+the EventBroker for SSE clients.
 """
 
 from __future__ import annotations
 
 import queue
 import threading
+import time
 from datetime import datetime
 
 import config
@@ -18,8 +19,9 @@ import ocr_service
 import summarizer
 from events import broker
 
-# Jobs are (kind, id): ("doc", doc_id) for OCR, ("summary", summary_id).
-# One queue for both — Ollama runs one model at a time on this box.
+# Jobs are (kind, id): ("ocr", run_id) for an OCR run, ("summary",
+# summary_id). One queue for both — Ollama runs one model at a time on
+# this box.
 _queue: queue.Queue[tuple[str, int]] = queue.Queue()
 _started = threading.Event()
 _cancel_lock = threading.Lock()
@@ -27,11 +29,8 @@ _cancelled: set[tuple[str, int]] = set()
 _active_clients: dict[tuple[str, int], object] = {}
 
 
-def enqueue(doc_id: int) -> None:
-    _queue.put(("doc", doc_id))
-
-
-enqueue_doc = enqueue
+def enqueue_run(run_id: int) -> None:
+    _queue.put(("ocr", run_id))
 
 
 def enqueue_summary(summary_id: int) -> None:
@@ -52,9 +51,9 @@ def _request_cancel(job: tuple[str, int]) -> None:
             pass
 
 
-def request_cancel(doc_id: int) -> None:
-    """Ask the worker to abandon this doc, interrupting Ollama if blocked."""
-    _request_cancel(("doc", doc_id))
+def request_cancel_run(run_id: int) -> None:
+    """Ask the worker to abandon this run, interrupting Ollama if blocked."""
+    _request_cancel(("ocr", run_id))
 
 
 def request_cancel_summary(summary_id: int) -> None:
@@ -84,8 +83,8 @@ def start_worker() -> None:
     _started.set()
     db.init_db()
     db.requeue_stale_summaries()
-    for doc_id in db.requeue_stale():
-        enqueue_doc(doc_id)
+    for run_id in db.requeue_stale_runs():
+        enqueue_run(run_id)
     thread = threading.Thread(target=_run, name="ocr-worker", daemon=True)
     thread.start()
 
@@ -131,15 +130,25 @@ def _run() -> None:
                     broker.publish(row["doc_id"], "summary_error",
                                    {"id": job_id, "message": str(exc)})
             else:
-                db.set_status(job_id, "error", f"Unexpected failure: {exc}")
-                broker.publish(job_id, "error", {"message": str(exc)})
+                run = db.get_ocr_run(job_id)
+                db.fail_ocr_run(job_id, f"Unexpected failure: {exc}")
+                if run is not None:
+                    db.set_document_status(
+                        run["doc_id"], "error", f"Unexpected failure: {exc}")
+                    db.reactivate_best_run(run["doc_id"])
+                    broker.publish(run["doc_id"], "error",
+                                   {"message": str(exc), "run_id": job_id})
         finally:
             _queue.task_done()
 
 
-def _process(doc_id: int) -> None:
+def _process(run_id: int) -> None:
+    run = db.get_ocr_run(run_id)
+    if run is None or run["status"] != "queued":
+        return
+    doc_id = run["doc_id"]
     doc = db.get_document(doc_id)
-    if doc is None or doc["status"] not in ("queued",):
+    if doc is None:
         return
 
     base = doc_dir(doc_id)
@@ -151,11 +160,24 @@ def _process(doc_id: int) -> None:
 
     log_file, log_line = _log_writer(doc_id)
 
+    # dpi is stored on the run, but older/degenerate rows can have it
+    # NULL; fall back to the document's own dpi rather than passing None
+    # into cached_render/render_pdf (finding 10 — a NULL dpi there dies
+    # as an unhandled TypeError).
+    dpi = run["dpi"] or doc["dpi"]
+
     def emit(kind: str, payload: dict) -> None:
+        payload = dict(payload, run_id=run_id)
+        # Written keyed by run_id, never through the doc-keyed compat
+        # setters (db.set_page_count/set_page_status): those resolve the
+        # target run via documents.active_run_id, which can already point
+        # at a *different* run by the time this one's events land (e.g. a
+        # second new-run request that raced in between) — see finding 1.
         if kind == "page_count":
-            db.set_page_count(doc_id, payload["total"])
+            db.set_document_page_count(doc_id, payload["total"])
+            db.init_run_pages(run_id, payload["total"])
         elif kind == "page_rendered":
-            db.set_page_status(doc_id, payload["page"], "rendered")
+            db.set_run_page_status(run_id, payload["page"], "rendered")
         if kind == "log":
             log_line(payload["msg"])
         elif kind == "progress":
@@ -166,50 +188,128 @@ def _process(doc_id: int) -> None:
                      f" ({payload['status']}, {len(payload['text'])} chars)")
         broker.publish(doc_id, kind, payload)
 
-    def page_done(page_no: int, status: str, text: str) -> None:
-        db.set_page_text(doc_id, page_no, status, text)
+    # Run totals are the sum of whatever per-page stats actually carried
+    # token counts (Tesseract pages never do); None if none did, rather
+    # than a misleading 0.
+    prompt_total = 0
+    eval_total = 0
+    saw_tokens = False
 
-    job = ("doc", doc_id)
+    def page_done(page_no: int, status: str, text: str, stats: dict,
+                  ms: int | None) -> None:
+        nonlocal prompt_total, eval_total, saw_tokens
+        prompt_tokens = (stats or {}).get("prompt_tokens")
+        eval_tokens = (stats or {}).get("eval_tokens")
+        if prompt_tokens is not None:
+            prompt_total += prompt_tokens
+            saw_tokens = True
+        if eval_tokens is not None:
+            eval_total += eval_tokens
+            saw_tokens = True
+        db.set_run_page(run_id, page_no, status, text,
+                        prompt_tokens, eval_tokens, ms)
+
+    job = ("ocr", run_id)
     cancelled = lambda: _is_cancelled(job)
+    render_ms: int | None = None
+    ocr_ms: int | None = None
+    ocr_started: float | None = None
+    started = time.monotonic()
+
+    def partial_metrics() -> tuple[int | None, int | None, int | None]:
+        """(render_ms, ocr_ms-so-far, total_ms-so-far) for an error/cancel
+        branch — finding 5: a stopped run's partial numbers are exactly
+        the datum a model-testing bench wants, not something to discard."""
+        ocr_so_far = (round((time.monotonic() - ocr_started) * 1000)
+                     if ocr_started is not None else None)
+        total_so_far = round((time.monotonic() - started) * 1000)
+        return render_ms, ocr_so_far, total_so_far
+
     try:
-        db.set_status(doc_id, "rendering")
-        broker.publish(doc_id, "status", {"status": "rendering"})
-        emit("log", {"msg": f"Starting document {doc['original_name']}"})
+        db.set_run_status(run_id, "rendering")
+        db.set_document_status(doc_id, "rendering")
+        broker.publish(doc_id, "status",
+                       {"status": "rendering", "run_id": run_id})
+        emit("log", {"msg": f"Starting document {doc['original_name']}"
+                            f" (run #{run_id}, model {run['model']})"})
 
         if doc["ext"] in config.PDF_EXTENSIONS:
-            image_paths = ocr_service.render_pdf(
-                original, doc["dpi"], pages_dir, thumbs_dir, emit, cancelled
-            )
+            cached_count = ocr_service.cached_render(pages_dir, thumbs_dir, dpi)
+            if cached_count is not None:
+                log_line("reusing rendered pages")
+                image_paths = [pages_dir / f"page_{n:04d}.png"
+                               for n in range(1, cached_count + 1)]
+                emit("page_count", {"total": cached_count})
+                for n in range(1, cached_count + 1):
+                    emit("page_rendered", {"page": n, "total": cached_count})
+            else:
+                t0 = time.monotonic()
+                image_paths = ocr_service.render_pdf(
+                    original, dpi, pages_dir, thumbs_dir, emit, cancelled
+                )
+                render_ms = round((time.monotonic() - t0) * 1000)
         else:
-            db.set_page_count(doc_id, 1)
+            t0 = time.monotonic()
+            db.set_document_page_count(doc_id, 1)
+            db.init_run_pages(run_id, 1)
             image_paths = ocr_service.prepare_image(
                 original, pages_dir, thumbs_dir, emit
             )
+            render_ms = round((time.monotonic() - t0) * 1000)
 
-        db.set_status(doc_id, "ocr")
-        broker.publish(doc_id, "status", {"status": "ocr"})
+        db.set_run_status(run_id, "ocr")
+        db.set_document_status(doc_id, "ocr")
+        broker.publish(doc_id, "status", {"status": "ocr", "run_id": run_id})
 
+        ocr_started = time.monotonic()
         page_texts = ocr_service.recognize_images(
-            doc["model"], image_paths, emit, page_done, cancelled,
-            lambda c: _register_client(job, c),
+            run["model"], image_paths, emit, page_done, cancelled,
+            lambda c: _register_client(job, c), langs=run["langs"],
         )
+        ocr_ms = round((time.monotonic() - ocr_started) * 1000)
 
         emit("log", {"msg": "Saving combined markdown..."})
         ocr_service.save_markdown_atomic(
             base / "result.md", "\n\n".join(page_texts)
         )
-        db.set_status(doc_id, "done")
-        broker.publish(doc_id, "done", {"page_count": len(page_texts)})
+        total_ms = round((time.monotonic() - started) * 1000)
+        db.finish_ocr_run(
+            run_id,
+            prompt_tokens=prompt_total if saw_tokens else None,
+            eval_tokens=eval_total if saw_tokens else None,
+            render_ms=render_ms, ocr_ms=ocr_ms, total_ms=total_ms,
+        )
+        db.set_document_status(doc_id, "done")
+        broker.publish(doc_id, "done",
+                       {"page_count": len(page_texts), "run_id": run_id})
         emit("log", {"msg": "Done."})
     except ocr_service.OCRCancelled:
         log_line("Stopped by user")
         if db.get_document(doc_id) is not None:
-            db.set_status(doc_id, "error", "Stopped by user")
-            broker.publish(doc_id, "error", {"message": "Stopped by user"})
+            r_ms, o_ms, t_ms = partial_metrics()
+            db.record_run_metrics(
+                run_id, prompt_tokens=prompt_total if saw_tokens else None,
+                eval_tokens=eval_total if saw_tokens else None,
+                render_ms=r_ms, ocr_ms=o_ms, total_ms=t_ms,
+            )
+            db.set_run_status(run_id, "cancelled", "Stopped by user")
+            db.set_document_status(doc_id, "error", "Stopped by user")
+            db.reactivate_best_run(doc_id)
+            broker.publish(doc_id, "error",
+                           {"message": "Stopped by user", "run_id": run_id})
     except ocr_service.OCRServiceError as exc:
         log_line(f"ERROR: {exc}")
-        db.set_status(doc_id, "error", str(exc))
-        broker.publish(doc_id, "error", {"message": str(exc)})
+        r_ms, o_ms, t_ms = partial_metrics()
+        db.record_run_metrics(
+            run_id, prompt_tokens=prompt_total if saw_tokens else None,
+            eval_tokens=eval_total if saw_tokens else None,
+            render_ms=r_ms, ocr_ms=o_ms, total_ms=t_ms,
+        )
+        db.fail_ocr_run(run_id, str(exc))
+        db.set_document_status(doc_id, "error", str(exc))
+        db.reactivate_best_run(doc_id)
+        broker.publish(doc_id, "error",
+                       {"message": str(exc), "run_id": run_id})
     finally:
         log_file.close()
         _clear_cancel(job)

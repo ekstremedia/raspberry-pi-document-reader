@@ -8,6 +8,7 @@ document storage directory (never a temp dir) so previews survive.
 
 from __future__ import annotations
 
+import json
 import queue
 import subprocess
 import threading
@@ -124,6 +125,50 @@ def prepare_image(src_path: Path, pages_dir: Path, thumbs_dir: Path,
     return [page_path]
 
 
+def _render_marker(pages_dir: Path) -> Path:
+    return pages_dir / "render.json"
+
+
+def cached_render(pages_dir: Path, thumbs_dir: Path, dpi: int) -> int | None:
+    """Page count if ``pages_dir``/``thumbs_dir`` already hold a complete
+    render at this dpi — lets a same-dpi run skip re-rendering PDF pages
+    entirely.
+
+    Returns ``None`` on a missing/corrupt marker, a dpi mismatch, or any
+    expected page or thumbnail file no longer being present (a missing
+    thumbnail would otherwise leave a permanently blank grid cell, since
+    document.js only ever sets a thumbnail's ``img.src`` once, from the
+    'page_rendered' event); the caller falls back to a normal render,
+    which overwrites the marker via ``record_render``.
+    """
+    try:
+        info = json.loads(_render_marker(pages_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if info.get("dpi") != dpi:
+        return None
+    count = info.get("page_count")
+    if not isinstance(count, int) or count <= 0:
+        return None
+    for n in range(1, count + 1):
+        name = f"page_{n:04d}.png"
+        if not (pages_dir / name).exists() or not (thumbs_dir / name).exists():
+            return None
+    return count
+
+
+def record_render(pages_dir: Path, dpi: int, page_count: int) -> None:
+    """Mark ``pages_dir`` as holding a complete render at ``dpi`` — a run
+    at a different dpi will not match and re-renders, overwriting this."""
+    try:
+        _render_marker(pages_dir).write_text(
+            json.dumps({"dpi": dpi, "page_count": page_count}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass  # best-effort cache marker; a missing one just skips reuse
+
+
 def render_pdf(pdf_path: Path, dpi: int, pages_dir: Path, thumbs_dir: Path,
                emit: EventCallback, cancelled=None) -> list[Path]:
     """Render every PDF page to PNG + thumbnail in the storage dirs."""
@@ -131,6 +176,12 @@ def render_pdf(pdf_path: Path, dpi: int, pages_dir: Path, thumbs_dir: Path,
         document = pymupdf.open(pdf_path)
     except Exception as exc:
         raise OCRServiceError(f"Could not open PDF: {exc}") from exc
+    # Invalidate the cache marker before touching page 1: a render
+    # cancelled or failed partway at a *different* dpi would otherwise
+    # leave the old marker valid while some page files on disk are
+    # already the new dpi — the next same-old-dpi run would get a
+    # mixed-dpi "hit". Missing marker is a normal, silent no-op.
+    _render_marker(pages_dir).unlink(missing_ok=True)
     with document:
         if document.needs_pass:
             raise OCRServiceError(
@@ -161,6 +212,7 @@ def render_pdf(pdf_path: Path, dpi: int, pages_dir: Path, thumbs_dir: Path,
                 ) from exc
             emit("page_rendered", {"page": page_no, "total": page_count})
             image_paths.append(image_path)
+    record_render(pages_dir, dpi, page_count)
     return image_paths
 
 
@@ -201,10 +253,28 @@ def model_supports_thinking(client: ollama.Client, model: str) -> bool:
     return "thinking" in model_capabilities(client, model)
 
 
+def _stats_from(chunk) -> dict:
+    """Extract Ollama's final-chunk metrics — mirrors
+    ``summarizer._stats_from`` field-for-field so OCR and summary runs
+    report the same numbers the same way."""
+    def ms(value):
+        return round(value / 1_000_000) if value else None
+
+    return {
+        "prompt_tokens": getattr(chunk, "prompt_eval_count", None),
+        "eval_tokens": getattr(chunk, "eval_count", None),
+        "total_ms": ms(getattr(chunk, "total_duration", None)),
+        "load_ms": ms(getattr(chunk, "load_duration", None)),
+        "prompt_ms": ms(getattr(chunk, "prompt_eval_duration", None)),
+        "eval_ms": ms(getattr(chunk, "eval_duration", None)),
+    }
+
+
 def _ocr_page_ollama(client: ollama.Client, model: str, image_path: Path,
                      page_no: int, emit: EventCallback,
-                     cancelled=None) -> str:
+                     cancelled=None) -> tuple[str, dict]:
     chunks: list[str] = []
+    stats: dict = {}
     stream = client.chat(
         model=model,
         messages=_messages_for(model, image_path),
@@ -224,7 +294,9 @@ def _ocr_page_ollama(client: ollama.Client, model: str, image_path: Path,
         if delta:
             chunks.append(delta)
             emit("stream_chunk", {"page": page_no, "text": delta})
-    return "".join(chunks).strip()
+        if getattr(chunk, "done", False):
+            stats = _stats_from(chunk)
+    return "".join(chunks).strip(), stats
 
 
 def call_interruptible(func: Callable[[], object], cancelled,
@@ -289,7 +361,7 @@ def wait_for_abandoned(timeout: float = 90.0,
 
 
 def _ocr_page_interruptible(client, model, image_path, page_no, emit,
-                            cancelled) -> str:
+                            cancelled) -> tuple[str, dict]:
     return call_interruptible(
         lambda: _ocr_page_ollama(
             client, model, image_path, page_no, emit, cancelled),
@@ -297,9 +369,9 @@ def _ocr_page_interruptible(client, model, image_path, page_no, emit,
     )
 
 
-def _ocr_page_tesseract(image_path: Path) -> str:
+def _ocr_page_tesseract(image_path: Path, langs: str) -> str:
     result = subprocess.run(
-        ["tesseract", str(image_path), "-", "-l", config.TESSERACT_LANGS],
+        ["tesseract", str(image_path), "-", "-l", langs],
         capture_output=True, text=True, timeout=120,
     )
     if result.returncode != 0:
@@ -311,12 +383,18 @@ def _ocr_page_tesseract(image_path: Path) -> str:
 
 def recognize_images(model: str, image_paths: list[Path],
                      emit: EventCallback,
-                     page_done: Callable[[int, str, str], None],
-                     cancelled=None, register_client=None) -> list[str]:
+                     page_done: Callable[[int, str, str, dict, int | None], None],
+                     cancelled=None, register_client=None,
+                     langs: str | None = None) -> list[str]:
     """OCR each page image in order; empty pages are recorded, not fatal.
 
-    ``page_done(page_no, status, text)`` persists each page as it finishes
-    so a crash mid-document loses at most the in-flight page.
+    ``page_done(page_no, status, text, stats, ms)`` persists each page as
+    it finishes so a crash mid-document loses at most the in-flight page.
+    ``stats`` is Ollama's final-chunk metrics (``{}`` for Tesseract);
+    ``ms`` is Tesseract's own wall-clock duration for that page, or
+    Ollama's self-reported ``total_ms`` — the model's own accounting is
+    trusted over wall clock once it is available, since it excludes this
+    process's queueing/interruptible-thread overhead.
     """
     total = len(image_paths)
     use_tesseract = model == config.TESSERACT_MODEL_ID
@@ -346,12 +424,17 @@ def recognize_images(model: str, image_paths: list[Path],
         emit("progress", {"phase": "ocr", "current": page_no, "total": total})
         engine = "Tesseract" if use_tesseract else f"Ollama ({model})"
         emit("log", {"msg": f"Recognizing page {page_no}/{total} with {engine}..."})
+        stats: dict = {}
+        ms: int | None = None
         try:
             if use_tesseract:
-                text = _ocr_page_tesseract(image_path)
+                t0 = time.monotonic()
+                text = _ocr_page_tesseract(image_path, langs or config.TESSERACT_LANGS)
+                ms = round((time.monotonic() - t0) * 1000)
             else:
-                text = _ocr_page_interruptible(
+                text, stats = _ocr_page_interruptible(
                     client, model, image_path, page_no, emit, cancelled)
+                ms = stats.get("total_ms")
         except OCRServiceError:
             raise
         except Exception as exc:
@@ -365,7 +448,7 @@ def recognize_images(model: str, image_paths: list[Path],
         if not text:
             emit("log", {"msg": f"Page {page_no}/{total} returned no text "
                                 "(blank page?), continuing."})
-        page_done(page_no, status, text)
+        page_done(page_no, status, text, stats, ms)
         emit("page_done", {"page": page_no, "total": total,
                            "status": status, "text": text})
         results.append(text)

@@ -541,35 +541,35 @@ def delete_document(doc_id: int) -> None:
         conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
 
 
-def reset_for_retry(doc_id: int, model: str | None = None) -> None:
+def set_document_status(doc_id: int, status: str, error: str | None = None) -> None:
+    """Update ``documents.status`` only — never touches ``ocr_runs``.
+
+    Once a caller drives an explicit run's status separately (worker.py,
+    routes.py, via ``set_run_status``/``finish_ocr_run``/``fail_ocr_run``),
+    this is how the document's status is kept mirroring it in today's
+    vocabulary. The two can legitimately diverge: a user Stop yields
+    'cancelled' on the run but 'error' here, since 'cancelled' is not a
+    legal ``documents.status`` value.
+    """
     conn = get_conn()
     with conn:
-        run_id = _ensure_active_run(conn, doc_id)
-        if run_id is not None:
-            final_model = conn.execute(
-                "SELECT COALESCE(?, model) AS m FROM documents WHERE id = ?",
-                (model, doc_id),
-            ).fetchone()["m"]
-            engine = _infer_engine(final_model)
+        if status == "rendering":
             conn.execute(
-                "UPDATE run_pages SET status = 'pending', text = NULL"
-                " WHERE run_id = ?",
-                (run_id,),
+                "UPDATE documents SET status = ?, error = NULL,"
+                " started_at = datetime('now') WHERE id = ?",
+                (status, doc_id),
             )
+        elif status in ("done", "error"):
             conn.execute(
-                "UPDATE ocr_runs SET status = 'queued', error = NULL,"
-                " model = ?, engine = ?, langs = ?,"
-                " started_at = NULL, finished_at = NULL WHERE id = ?",
-                (final_model, engine,
-                 config.TESSERACT_LANGS if engine == "tesseract" else None,
-                 run_id),
+                "UPDATE documents SET status = ?, error = ?,"
+                " finished_at = datetime('now') WHERE id = ?",
+                (status, error, doc_id),
             )
-        conn.execute(
-            "UPDATE documents SET status = 'queued', error = NULL,"
-            " started_at = NULL, finished_at = NULL,"
-            " model = COALESCE(?, model) WHERE id = ?",
-            (model, doc_id),
-        )
+        else:
+            conn.execute(
+                "UPDATE documents SET status = ?, error = ? WHERE id = ?",
+                (status, error, doc_id),
+            )
 
 
 # --------------------------------------------------------------- ocr_runs
@@ -585,6 +585,66 @@ def create_ocr_run(doc_id: int, engine: str, model: str,
             (doc_id, engine, model, dpi, langs),
         )
     return cur.lastrowid
+
+
+def create_ocr_run_and_activate(doc_id: int, engine: str, model: str,
+                                dpi: int | None = None,
+                                langs: str | None = None) -> int | None:
+    """Create a brand-new run for this document and make it the one shown
+    live — used by ``upload()`` for a document's first run and by the
+    new-run endpoint for every attempt after that.
+
+    Every call is a fresh ``ocr_runs`` row; previous runs and their
+    ``run_pages`` are never touched. ``documents.active_run_id`` moves to
+    this run immediately (not just once it finishes) so the existing
+    page/thumbnail machinery — ``get_pages``, ``get_page``,
+    ``profile_source``, all keyed off ``active_run_id`` — shows this run's
+    progress live, exactly as it showed the single persistent run before
+    per-attempt runs existed. ``documents.model``/``dpi`` (display-only
+    columns) move with it, and the document is reset to 'queued' so a
+    retry after 'done'/'error' looks freshly queued again.
+
+    The activation is conditioned, inside the same transaction, on the
+    document still being 'done'/'error' at the moment it runs — not just
+    when the caller checked it — OR having no run at all yet (a brand new
+    upload, `active_run_id IS NULL`, whose freshly minted ``doc_id`` no
+    concurrent request could possibly know yet). Two concurrent new-run
+    requests on an *existing* document (a double-clicked Retry across
+    gthreads) would otherwise both pass a prior status check, both insert
+    a run, and race to set ``active_run_id``: whichever loses would leave
+    the worker writing the winner's page rows into the loser's
+    ``ocr_runs`` row (they were both 'queued' when the worker actually
+    picked one up), and the other run would sit 'queued' forever with
+    nothing ever moving it along. Returns ``None`` if neither condition
+    held (someone else's concurrent request already won, or it started
+    processing some other way); the inserted run row is rolled back in
+    that case — nothing orphaned.
+    """
+    conn = get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        cur = conn.execute(
+            "INSERT INTO ocr_runs (doc_id, engine, model, dpi, langs)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (doc_id, engine, model, dpi, langs),
+        )
+        run_id = cur.lastrowid
+        activated = conn.execute(
+            "UPDATE documents SET active_run_id = ?, status = 'queued',"
+            " error = NULL, started_at = NULL, finished_at = NULL,"
+            " model = ?, dpi = COALESCE(?, dpi)"
+            " WHERE id = ?"
+            " AND (status IN ('done', 'error') OR active_run_id IS NULL)",
+            (run_id, model, dpi, doc_id),
+        )
+        if activated.rowcount == 0:
+            conn.rollback()
+            return None
+        conn.commit()
+        return run_id
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def get_ocr_run(run_id: int) -> sqlite3.Row | None:
@@ -620,6 +680,48 @@ def set_run_status(run_id: int, status: str, error: str | None = None) -> None:
                 "UPDATE ocr_runs SET status = ?, error = ? WHERE id = ?",
                 (status, error, run_id),
             )
+
+
+def init_run_pages(run_id: int, page_count: int) -> None:
+    """Create the pending ``run_pages`` placeholder rows for this run.
+
+    Keyed directly by ``run_id`` — never through ``documents.active_run_id``
+    the way the older doc-keyed ``set_page_count`` is, which can point at a
+    different run (older or, after a double-submitted new-run request,
+    even a not-yet-started one) than the one actually in flight.
+    """
+    conn = get_conn()
+    with conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO run_pages (run_id, page_no) VALUES (?, ?)",
+            [(run_id, n) for n in range(1, page_count + 1)],
+        )
+
+
+def set_run_page_status(run_id: int, page_no: int, status: str) -> None:
+    """Update one page's status for a specific run — the run-keyed
+    counterpart to the doc-keyed ``set_page_status``."""
+    if status not in _RUN_PAGE_STATUSES:
+        return
+    conn = get_conn()
+    with conn:
+        conn.execute(
+            "UPDATE run_pages SET status = ? WHERE run_id = ? AND page_no = ?",
+            (status, run_id, page_no),
+        )
+
+
+def set_document_page_count(doc_id: int, page_count: int) -> None:
+    """Update ``documents.page_count`` only — no ``run_pages`` side
+    effect, unlike ``set_page_count``. Page count is a document-level
+    property (a PDF's page count does not depend on which run rendered
+    it), but writing it must not go anywhere near ``active_run_id``."""
+    conn = get_conn()
+    with conn:
+        conn.execute(
+            "UPDATE documents SET page_count = ? WHERE id = ?",
+            (page_count, doc_id),
+        )
 
 
 def set_run_page(run_id: int, page_no: int, status: str, text: str | None = None,
@@ -659,6 +761,55 @@ def fail_ocr_run(run_id: int, error: str) -> None:
             "UPDATE ocr_runs SET status = 'error', error = ?,"
             " finished_at = datetime('now') WHERE id = ?",
             (error, run_id),
+        )
+
+
+def record_run_metrics(run_id: int, prompt_tokens: int | None = None,
+                       eval_tokens: int | None = None,
+                       render_ms: int | None = None,
+                       ocr_ms: int | None = None,
+                       total_ms: int | None = None) -> None:
+    """Persist whatever render/OCR metrics were gathered so far, without
+    touching status/error/finished_at.
+
+    For a model-testing bench a stopped or failed run's partial numbers
+    are exactly the datum wanted — call this right before
+    ``set_run_status(..., 'cancelled', ...)``/``fail_ocr_run`` so they are
+    not silently discarded the way they were before this existed.
+    """
+    conn = get_conn()
+    with conn:
+        conn.execute(
+            "UPDATE ocr_runs SET prompt_tokens = ?, eval_tokens = ?,"
+            " render_ms = ?, ocr_ms = ?, total_ms = ? WHERE id = ?",
+            (prompt_tokens, eval_tokens, render_ms, ocr_ms, total_ms, run_id),
+        )
+
+
+def reactivate_best_run(doc_id: int) -> None:
+    """Move ``active_run_id`` back to the newest remaining 'done' run.
+
+    Call this after a run ends in 'error'/'cancelled': a failed retry
+    must not hide a prior good result — ``profile_source``, ``get_pages``,
+    the page-text view and ``pages_done`` are all keyed off
+    ``active_run_id``, and ``result.md`` on disk is untouched by a failed
+    run (only a successful one ever rewrites it), so pointing back at the
+    last 'done' run makes all of those consistent with it again. A no-op
+    if no 'done' run exists — the failed/cancelled run stays active since
+    there is nothing better to show.
+    """
+    conn = get_conn()
+    with conn:
+        best = conn.execute(
+            "SELECT id FROM ocr_runs WHERE doc_id = ? AND status = 'done'"
+            " ORDER BY id DESC LIMIT 1",
+            (doc_id,),
+        ).fetchone()
+        if best is None:
+            return
+        conn.execute(
+            "UPDATE documents SET active_run_id = ? WHERE id = ?",
+            (best["id"], doc_id),
         )
 
 
@@ -759,34 +910,66 @@ def requeue_stale_summaries() -> list[int]:
     return [row["id"] for row in rows]
 
 
-def requeue_stale() -> list[int]:
-    """Reset docs left mid-flight by a crash/restart; return their ids."""
+def requeue_stale_runs() -> list[int]:
+    """Crash recovery for ``ocr_runs``/``documents`` left mid-flight by a
+    restart.
+
+    A run caught 'queued' was never touched by the worker — it is safe
+    (and cheap) to hand back to it unchanged, so its id comes back for the
+    caller to re-enqueue. A run caught 'rendering' or 'ocr' is failed
+    outright rather than resumed: mirrors ``requeue_stale_summaries``'
+    rationale — runs are cheap to re-launch deliberately, and mid-run
+    recognized text on a crashed process is not something to trust a
+    silent resume with. The owning document's status is set to 'error' to
+    match (today's vocabulary mirrors the run); a document whose run was
+    only 'queued' needs no such update — it was already 'queued'.
+
+    A second sweep then catches documents no run-level fix reaches: one
+    stuck in a non-terminal status with no run at all (a crash between
+    ``create_document`` and ``create_ocr_run_and_activate`` — two separate
+    transactions), or whose ``active_run_id`` already points at a
+    terminal run (an equivalent inconsistency from some other crash
+    window). Both are swept to 'error' too, or they would stay 'queued'
+    forever with nothing to ever pick them up.
+    """
     conn = get_conn()
-    rows = conn.execute(
-        "SELECT id FROM documents WHERE status IN ('queued','rendering','ocr')"
-        " ORDER BY created_at, id"
-    ).fetchall()
-    ids = [row["id"] for row in rows]
+    queued_ids: list[int] = []
     with conn:
-        for doc_id in ids:
-            run_id = _ensure_active_run(conn, doc_id)
-            if run_id is None:
+        rows = conn.execute(
+            "SELECT id, doc_id, status FROM ocr_runs"
+            " WHERE status IN ('queued', 'rendering', 'ocr') ORDER BY id"
+        ).fetchall()
+        for row in rows:
+            if row["status"] == "queued":
+                queued_ids.append(row["id"])
                 continue
             conn.execute(
-                "UPDATE run_pages SET status = 'pending', text = NULL"
-                " WHERE run_id = ? AND status NOT IN ('done','empty')",
-                (run_id,),
+                "UPDATE ocr_runs SET status = 'error',"
+                " error = 'Interrupted by a server restart',"
+                " finished_at = datetime('now') WHERE id = ?",
+                (row["id"],),
             )
             conn.execute(
-                "UPDATE ocr_runs SET status = 'queued', error = NULL"
-                " WHERE id = ?",
-                (run_id,),
+                "UPDATE documents SET status = 'error',"
+                " error = 'Interrupted by a server restart',"
+                " finished_at = datetime('now') WHERE id = ?",
+                (row["doc_id"],),
             )
+        stuck = conn.execute(
+            "SELECT d.id FROM documents d"
+            " LEFT JOIN ocr_runs r ON r.id = d.active_run_id"
+            " WHERE d.status IN ('queued', 'rendering', 'ocr')"
+            " AND (d.active_run_id IS NULL"
+            "      OR r.status IN ('done', 'error', 'cancelled'))"
+        ).fetchall()
+        for row in stuck:
             conn.execute(
-                "UPDATE documents SET status = 'queued' WHERE id = ?",
-                (doc_id,),
+                "UPDATE documents SET status = 'error',"
+                " error = 'Interrupted by a server restart',"
+                " finished_at = datetime('now') WHERE id = ?",
+                (row["id"],),
             )
-    return ids
+    return queued_ids
 
 
 # ------------------------------------------------------------- settings
