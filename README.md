@@ -112,6 +112,7 @@ unit — change both to move the app to a different path).
 Run the test suite with:
 
 ```bash
+.venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest -q
 ```
 

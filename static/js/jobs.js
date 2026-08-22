@@ -13,6 +13,14 @@
   const RUNNING_OCR = new Set(["queued", "rendering", "ocr"]);
   const RUNNING_SUMMARY = new Set(["queued", "running"]);
 
+  // Namespaced model names ("user/model:tag") contain a literal "/" that
+  // Flask's <path:model> route wants intact; encodeURIComponent() would
+  // percent-encode it to %2F, which Apache 404s on when
+  // AllowEncodedSlashes is unset. Encode each path segment, keep the "/".
+  function encodeModelPath(m) {
+    return m.split("/").map(encodeURIComponent).join("/");
+  }
+
   // Coarse page-granularity progress pushed on the global channel,
   // keyed "kind:id" — patched directly onto a running row's metrics
   // cell by the job_progress listener below, and consulted here so a
@@ -148,7 +156,7 @@
       stop.textContent = "■ Stop";
       stop.addEventListener("click", () => {
         if (!confirm("Stop this pull?")) return;
-        post(`${root}api/settings/models/${encodeURIComponent(pull.model)}/pull/stop`).then(fetchJobs);
+        post(`${root}api/settings/models/${encodeModelPath(pull.model)}/pull/stop`).then(fetchJobs);
       });
       actions.appendChild(stop);
     }

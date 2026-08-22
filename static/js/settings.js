@@ -14,6 +14,14 @@
     });
   }
 
+  // Namespaced model names ("user/model:tag") contain a literal "/" that
+  // Flask's <path:model> route wants intact; encodeURIComponent() would
+  // percent-encode it to %2F, which Apache 404s on when
+  // AllowEncodedSlashes is unset. Encode each path segment, keep the "/".
+  function encodeModelPath(m) {
+    return m.split("/").map(encodeURIComponent).join("/");
+  }
+
   function formatBytes(n) {
     if (!n) return "–";
     const units = ["B", "KB", "MB", "GB"];
@@ -86,7 +94,7 @@
     del.addEventListener("click", () => {
       if (!confirm(`Delete ${m.id}? This removes it from Ollama.`)) return;
       del.disabled = true;
-      fetch(`${root}api/settings/models/${encodeURIComponent(m.id)}/delete`, {
+      fetch(`${root}api/settings/models/${encodeModelPath(m.id)}/delete`, {
         method: "POST",
         headers: { Accept: "application/json" },
       })
@@ -152,7 +160,7 @@
       stop.className = "btn btn-danger-ghost";
       stop.textContent = "■ Stop";
       stop.addEventListener("click", () => {
-        post(`${root}api/settings/models/${encodeURIComponent(model)}/pull/stop`);
+        post(`${root}api/settings/models/${encodeModelPath(model)}/pull/stop`);
       });
       row.appendChild(stop);
     }

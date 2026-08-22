@@ -40,6 +40,18 @@ def test_build_messages_replaces_language_clause_when_set():
     assert config.SUMMARY_LANGUAGE_CLAUSE not in system
 
 
+def test_build_messages_same_sentinel_matches_default():
+    # Nothing in the app can pass the literal string "same" today (routes
+    # validates against config.SUMMARY_OUTPUT_LANGUAGES and maps empty to
+    # None), but build_messages should be safe called standalone with it.
+    lower = summarizer.build_messages(
+        "profile", None, "a.pdf", [1], "some text", output_language="same")
+    upper = summarizer.build_messages(
+        "profile", None, "a.pdf", [1], "some text", output_language="Same")
+    assert _system(lower) == config.SUMMARY_SYSTEM_PROMPT
+    assert _system(upper) == config.SUMMARY_SYSTEM_PROMPT
+
+
 def test_build_messages_different_languages_differ():
     en = summarizer.build_messages(
         "profile", None, "a.pdf", [1], "some text",

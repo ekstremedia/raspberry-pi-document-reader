@@ -797,11 +797,13 @@ def delete_ocr_run(run_id: int) -> dict:
     ``result.md``, or ``result.md`` should be removed if ``None``.
     """
     conn = get_conn()
-    with conn:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
         row = conn.execute(
             "SELECT doc_id FROM ocr_runs WHERE id = ?", (run_id,)
         ).fetchone()
         if row is None:
+            conn.rollback()
             return {"reconciled": False}
         doc_id = row["doc_id"]
         doc = conn.execute(
@@ -812,6 +814,7 @@ def delete_ocr_run(run_id: int) -> dict:
         # documents.active_run_id when it pointed at this run.
         conn.execute("DELETE FROM ocr_runs WHERE id = ?", (run_id,))
         if not was_active:
+            conn.commit()
             return {"reconciled": False}
         replacement = conn.execute(
             "SELECT id, model, dpi FROM ocr_runs WHERE doc_id = ?"
@@ -826,6 +829,7 @@ def delete_ocr_run(run_id: int) -> dict:
                 (replacement["id"], replacement["model"], replacement["dpi"],
                  doc_id),
             )
+            conn.commit()
             return {"reconciled": True, "doc_id": doc_id,
                     "promoted_run_id": replacement["id"]}
         conn.execute(
@@ -833,7 +837,11 @@ def delete_ocr_run(run_id: int) -> dict:
             " error = 'No OCR runs remain — start a new run.' WHERE id = ?",
             (doc_id,),
         )
+        conn.commit()
         return {"reconciled": True, "doc_id": doc_id, "promoted_run_id": None}
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def get_run_pages(run_id: int) -> list[sqlite3.Row]:

@@ -87,6 +87,12 @@ def build_messages(preset: str, instruction: str | None, doc_name: str,
         task += f"\n\nAlso answer this specifically: {instruction.strip()}"
     page_list = ", ".join(str(p) for p in pages)
     system_prompt = config.SUMMARY_SYSTEM_PROMPT
+    # Nothing in the app passes the literal string "same" today —
+    # routes.summarize validates against config.SUMMARY_OUTPUT_LANGUAGES
+    # and maps empty to None — but treat it as a synonym for None so this
+    # function stays safe called standalone.
+    if output_language and output_language.strip().lower() == "same":
+        output_language = None
     if output_language:
         # Replace the same-language clause with a target-language one —
         # appending would leave both instructions in the prompt at once

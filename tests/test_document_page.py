@@ -74,7 +74,7 @@ def test_document_page_context_includes_runs_and_stats(client):
     base = worker.doc_dir(doc_id)
     (base / "pages").mkdir(parents=True)
     (base / "pages" / "page_0001.png").write_bytes(b"x" * 500)
-    (base / f"original.pdf").write_bytes(b"y" * 1000)
+    (base / "original.pdf").write_bytes(b"y" * 1000)
 
     resp, ctx = _captured_context(
         flask_app, f"/doc/{doc_id}", test_client)
