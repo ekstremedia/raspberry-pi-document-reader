@@ -149,6 +149,12 @@
           <option value="{{ pid }}" {% if pid == default_preset %}selected{% endif %}>{{ preset.label }}</option>
           {% endfor %}
         </select>
+        <select id="summary-language" title="Output language">
+          <option value="" {% if not default_output_language %}selected{% endif %}>Same as document</option>
+          {% for lang in output_languages %}
+          <option value="{{ lang }}" {% if lang == default_output_language %}selected{% endif %}>{{ lang }}</option>
+          {% endfor %}
+        </select>
         <input type="text" id="summary-instruction" maxlength="300"
                placeholder="Optional: ask something specific…">
         <button class="btn btn-accent" type="button" id="summarize-btn">✨ Summarize</button>

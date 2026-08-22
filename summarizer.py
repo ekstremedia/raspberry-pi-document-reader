@@ -80,13 +80,27 @@ def preset_prompt(preset: str) -> str:
 
 
 def build_messages(preset: str, instruction: str | None, doc_name: str,
-                   pages: list[int], source_text: str) -> list[dict]:
+                   pages: list[int], source_text: str,
+                   output_language: str | None = None) -> list[dict]:
     task = preset_prompt(preset)
     if instruction:
         task += f"\n\nAlso answer this specifically: {instruction.strip()}"
     page_list = ", ".join(str(p) for p in pages)
+    system_prompt = config.SUMMARY_SYSTEM_PROMPT
+    if output_language:
+        # Replace the same-language clause with a target-language one —
+        # appending would leave both instructions in the prompt at once
+        # ("write in the same language" AND "answer in English"), which
+        # is contradictory and confuses small models. Byte-identical
+        # prompt when output_language is None/"same".
+        language_clause = (
+            f"Translate where needed — answer entirely in "
+            f"{output_language}."
+        )
+        system_prompt = system_prompt.replace(
+            config.SUMMARY_LANGUAGE_CLAUSE, language_clause)
     return [
-        {"role": "system", "content": config.SUMMARY_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": (
             f"{task}\n\n"
             f"Document: {doc_name}\n"

@@ -616,7 +616,7 @@ def _process_summary(summary_id: int) -> None:
 
         messages = summarizer.build_messages(
             row["preset"], row["instruction"], doc["original_name"],
-            pages, source)
+            pages, source, row["output_language"])
         text, thinking, stats = summarizer.summarize(
             model, messages, emit, cancelled)
 

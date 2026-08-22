@@ -735,7 +735,8 @@
       const url = kind === "ocr" ? data.newRunUrl : data.summarizeUrl;
       const payload = kind === "ocr"
         ? { model: row.model, dpi: row.dpi, langs: row.langs || "" }
-        : { model: row.model, preset: row.preset, instruction: row.instruction || "" };
+        : { model: row.model, preset: row.preset, instruction: row.instruction || "",
+            output_language: row.output_language || "" };
       post(url, payload)
         .then(() => { loadRuns(); loadSummaries(); ensureConnected(); })
         .catch((err) => alert(err.message || "Re-run failed."));
@@ -833,7 +834,7 @@
     engineEl.className = "job-model";
     engineEl.textContent = kind === "ocr"
       ? [row.engine, row.langs].filter(Boolean).join(" · ")
-      : (row.preset_label || row.preset || "–");
+      : [row.preset_label || row.preset || "–", languageLabel(row)].join(" · ");
     el.appendChild(engineEl);
 
     const statusEl = document.createElement("span");
@@ -918,6 +919,10 @@
     document.getElementById("ai-compare").classList.add("hidden");
   });
 
+  function languageLabel(row) {
+    return row.output_language || "same";
+  }
+
   function entryLabel(kind, row) {
     return kind === "ocr"
       ? `${row.model} · run #${row.id}`
@@ -926,6 +931,7 @@
 
   function compareMetricsFor(kind, row) {
     const bits = [];
+    if (kind === "summary") bits.push("lang " + languageLabel(row));
     bits.push(fmtDuration(row.total_ms) || "– duration");
     bits.push(tokTallyText(row) + " tokens");
     bits.push(tokPerSecText(kind, row) + " tok/s");
@@ -1032,6 +1038,7 @@
   // ---- launcher: new summary (unchanged behaviour, relocated) ----
   const modelSel = document.getElementById("summary-model");
   const presetSel = document.getElementById("summary-preset");
+  const languageSel = document.getElementById("summary-language");
   const instructionEl = document.getElementById("summary-instruction");
   const summarizeBtn = document.getElementById("summarize-btn");
   const tabsEl = document.getElementById("summary-tabs");
@@ -1287,6 +1294,7 @@
       model,
       preset: presetSel.value,
       instruction: instructionEl.value.trim(),
+      output_language: languageSel.value,
     })
       .then(({ summary }) => {
         upsertSummary(summary);

@@ -217,6 +217,8 @@ def document(doc_id):
         default_preset=config.DEFAULT_SUMMARY_PRESET,
         profile_pages=config.SUMMARY_PROFILE_PAGES,
         dpi_options=config.DPI_OPTIONS,
+        output_languages=config.SUMMARY_OUTPUT_LANGUAGES,
+        default_output_language=db.effective_default_output_language(),
         runs=runs, summaries=summary_rows, stats=stats,
     )
 
@@ -381,16 +383,26 @@ def summaries(doc_id):
 
 @bp.post("/doc/<int:doc_id>/summarize")
 def summarize(doc_id):
-    _get_doc_or_404(doc_id)
+    doc = _get_doc_or_404(doc_id)
     payload = request.get_json(silent=True) or request.form
     model = (payload.get("model") or "").strip()
     preset = (payload.get("preset") or config.DEFAULT_SUMMARY_PRESET).strip()
     instruction = (payload.get("instruction") or "").strip()
+    output_language = (payload.get("output_language") or "").strip() or None
 
     if not model:
         return jsonify({"error": "Pick a model first."}), 400
     if preset not in config.SUMMARY_PRESETS:
         return jsonify({"error": f"Unknown summary style {preset!r}."}), 400
+    if output_language and output_language not in config.SUMMARY_OUTPUT_LANGUAGES:
+        return jsonify({
+            "error": f"Unknown output language {output_language!r}."
+        }), 400
+    if preset == config.TRANSLATE_PRESET and not output_language:
+        return jsonify({
+            "error": "Translate needs a target language — pick one other "
+                     "than \"Same as document\"."
+        }), 400
     _, pages, _ = db.profile_source(doc_id)
     if not pages:
         return jsonify({
@@ -398,7 +410,9 @@ def summarize(doc_id):
                      "run OCR first."
         }), 409
 
-    summary_id = db.create_summary(doc_id, model, preset, instruction)
+    summary_id = db.create_summary(
+        doc_id, model, preset, instruction,
+        output_language=output_language, source_run_id=doc["active_run_id"])
     worker.enqueue_summary(summary_id)
     row = db.get_summary(summary_id)
     broker.publish(doc_id, "summary_status",
