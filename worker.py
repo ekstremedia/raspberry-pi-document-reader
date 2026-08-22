@@ -13,6 +13,8 @@ import threading
 import time
 from datetime import datetime
 
+import ollama
+
 import config
 import db
 import ocr_service
@@ -20,13 +22,14 @@ import summarizer
 from events import GLOBAL_CHANNEL, broker
 
 # Jobs are (kind, id): ("ocr", run_id) for an OCR run, ("summary",
-# summary_id). One queue for both — Ollama runs one model at a time on
-# this box.
-_queue: queue.Queue[tuple[str, int]] = queue.Queue()
+# summary_id), or ("pull", model) for a Settings-page model pull (Phase
+# 5). One queue for all three — Ollama runs one model at a time on this
+# box, and a pull competes for the same RAM budget as OCR/summaries.
+_queue: queue.Queue[tuple[str, int | str]] = queue.Queue()
 _started = threading.Event()
 _cancel_lock = threading.Lock()
-_cancelled: set[tuple[str, int]] = set()
-_active_clients: dict[tuple[str, int], object] = {}
+_cancelled: set[tuple[str, int | str]] = set()
+_active_clients: dict[tuple[str, int | str], object] = {}
 
 # Flipped by pause_queue()/resume_queue() (both run in-process — gunicorn
 # is workers=1 — so an in-memory Event is enough for same-process
@@ -88,7 +91,78 @@ def enqueue_summary(summary_id: int) -> None:
     _publish_job_queued("summary", summary_id)
 
 
-def _request_cancel(job: tuple[str, int]) -> None:
+# ------------------------------------------------------------- model pulls
+
+# Pulls are not ``ocr_runs``/``summaries`` rows — there is nothing to
+# persist a pull's progress into, and a half-finished pull on restart is
+# simply abandoned (the user re-pulls). This in-process dict is therefore
+# the only record of a pull; safe only because gunicorn stays workers=1.
+# Keyed by model name — one entry per model ever pulled this process,
+# most recent attempt wins.
+_pull_lock = threading.Lock()
+_pulls: dict[str, dict] = {}
+
+
+# A finished pull (done/error/cancelled) stays visible to list_pulls()
+# for this long after it ended, so a Jobs/Settings page gets one last
+# look at the terminal state; older than that it is dropped rather than
+# accumulating for the life of the process (finding 5) — there is no
+# DB row backing a pull the way there is for ocr_runs/summaries, so
+# nothing else ever bounds this dict's size.
+_PULL_HISTORY_SECONDS = 30.0
+
+
+def enqueue_pull(model: str) -> None:
+    """Queue a model pull through the same worker queue as OCR/summary
+    jobs — never concurrent with them, so a pull never stacks a second
+    model's download/load on top of one already resident (finding: the
+    RAM budget constraint applies just as much to a pull as to OCR).
+    Raises ``ValueError`` if this model is already queued or pulling.
+    """
+    with _pull_lock:
+        existing = _pulls.get(model)
+        if existing is not None and existing["status"] in ("queued", "running"):
+            raise ValueError(f"{model!r} is already being pulled.")
+        _pulls[model] = {
+            "kind": "pull", "id": model, "model": model, "status": "queued",
+            "message": None, "completed": 0, "total": 0, "error": None,
+            "finished_at": None,
+        }
+    _queue.put(("pull", model))
+    broker.publish(GLOBAL_CHANNEL, "job_queued", {
+        "kind": "pull", "id": model, "doc_id": None, "doc_name": model,
+        "model": model,
+    })
+
+
+def pull_status(model: str) -> dict | None:
+    with _pull_lock:
+        entry = _pulls.get(model)
+        return dict(entry) if entry is not None else None
+
+
+def list_pulls() -> list[dict]:
+    """Snapshot of every pull still worth showing, merged onto
+    ``db.list_jobs()``'s rows by the Jobs and Settings pages (pulls have
+    no DB row of their own). Queued/running entries are always included;
+    a terminal one is dropped ``_PULL_HISTORY_SECONDS`` after it
+    finished (finding 5).
+
+    Ordering is plain dict insertion order — the order each distinct
+    model was *first ever* enqueued this process. Re-pulling a model
+    reuses its existing key, so that does not move it; this is not a
+    "most recently started" ordering.
+    """
+    now = time.monotonic()
+    with _pull_lock:
+        return [
+            dict(entry) for entry in _pulls.values()
+            if entry["finished_at"] is None
+            or now - entry["finished_at"] <= _PULL_HISTORY_SECONDS
+        ]
+
+
+def _request_cancel(job: tuple[str, int | str]) -> None:
     with _cancel_lock:
         _cancelled.add(job)
         client = _active_clients.get(job)
@@ -111,17 +185,57 @@ def request_cancel_summary(summary_id: int) -> None:
     _request_cancel(("summary", summary_id))
 
 
-def _register_client(job: tuple[str, int], client) -> None:
+def request_cancel_pull(model: str) -> None:
+    """Abandon a pull. A 'running' pull is cancelled the same way an
+    OCR/summary Stop is — force-close the client's connection; Ollama
+    notices and drops the download. Cheap to support because
+    ``_request_cancel``/``_active_clients`` are already generic over any
+    ``(kind, id)`` job, pull included.
+
+    A still-'queued' pull is different (finding 1): ``_run()`` calls
+    ``_clear_cancel()`` unconditionally the moment it dequeues a job, to
+    guarantee a *freshly started* job never inherits a stale cancel flag
+    from an earlier attempt at the same id. That guarantee is exactly
+    what would silently wipe a Stop requested while this pull was still
+    sitting in the queue — the flag would be gone by the time
+    ``_process_pull`` ever looked at it, and the download would proceed
+    in full. So a 'queued' entry is marked 'cancelled' directly in the
+    registry instead of going through the ``_cancelled`` flag at all;
+    ``_process_pull``'s own guard (only ever starts an entry that is
+    still 'queued') then turns the eventually-dequeued job into a no-op,
+    mirroring ``routes.stop_summary``'s queued branch.
+    """
+    with _pull_lock:
+        entry = _pulls.get(model)
+        status = entry["status"] if entry is not None else None
+        if status == "queued":
+            entry["status"] = "cancelled"
+            entry["finished_at"] = time.monotonic()
+    if status == "queued":
+        broker.publish(GLOBAL_CHANNEL, "job_progress", {
+            "kind": "pull", "id": model, "status": "cancelled",
+            "completed": 0, "total": 0,
+        })
+        return
+    if status == "running":
+        _request_cancel(("pull", model))
+    # else: nothing to cancel (missing entry, or already terminal) —
+    # a no-op, so this never grows ``_cancelled`` for a job that was
+    # never actually running (finding 8's route-level guard is the
+    # primary defense; this is the belt-and-braces backstop).
+
+
+def _register_client(job: tuple[str, int | str], client) -> None:
     with _cancel_lock:
         _active_clients[job] = client
 
 
-def _is_cancelled(job: tuple[str, int]) -> bool:
+def _is_cancelled(job: tuple[str, int | str]) -> bool:
     with _cancel_lock:
         return job in _cancelled
 
 
-def _clear_cancel(job: tuple[str, int]) -> None:
+def _clear_cancel(job: tuple[str, int | str]) -> None:
     with _cancel_lock:
         _cancelled.discard(job)
         _active_clients.pop(job, None)
@@ -237,6 +351,8 @@ def _run(max_iterations: int | None = None) -> None:
             ocr_service.wait_for_abandoned()
             if kind == "summary":
                 _process_summary(job_id)
+            elif kind == "pull":
+                _process_pull(job_id)
             else:
                 _process(job_id)
         except Exception as exc:  # last-resort guard: worker must survive
@@ -246,6 +362,20 @@ def _run(max_iterations: int | None = None) -> None:
                 if row is not None:
                     broker.publish(row["doc_id"], "summary_error",
                                    {"id": job_id, "message": str(exc)})
+            elif kind == "pull":
+                # _process_pull() catches everything it can itself; this
+                # is only the unforeseen case, same "last-resort" role as
+                # the ocr/summary branches above.
+                with _pull_lock:
+                    entry = _pulls.get(job_id)
+                    if entry is not None:
+                        entry["status"] = "error"
+                        entry["error"] = f"Unexpected failure: {exc}"
+                        entry["finished_at"] = time.monotonic()
+                broker.publish(GLOBAL_CHANNEL, "job_progress", {
+                    "kind": "pull", "id": job_id, "status": "error",
+                    "error": f"Unexpected failure: {exc}",
+                })
             else:
                 run = db.get_ocr_run(job_id)
                 db.fail_ocr_run(job_id, f"Unexpected failure: {exc}")
@@ -506,6 +636,91 @@ def _process_summary(summary_id: int) -> None:
                        {"id": summary_id, "message": str(exc)})
     finally:
         log_file.close()
+        _clear_cancel(job)
+
+
+def _process_pull(model: str) -> None:
+    """Stream a Settings-page model pull through the same worker queue as
+    OCR/summary jobs. Progress (``status``/``completed``/``total`` from
+    Ollama's own progress dicts) is throttled onto the global channel at
+    roughly 1/s or on a whole-percent change — a raw pull stream can emit
+    far faster than that, and every open Jobs/Settings page shares this
+    one channel.
+
+    Stop is supported the same cheap way OCR/summary Stop is: the client
+    is registered so ``request_cancel_pull`` can force-close its
+    connection; a request blocked in the model registry's own read loop
+    notices the closed socket and this loop's own ``_is_cancelled`` check
+    (reached between chunks) raises promptly otherwise.
+    """
+    with _pull_lock:
+        entry = _pulls.get(model)
+        if entry is None or entry["status"] != "queued":
+            return
+        entry["status"] = "running"
+
+    job = ("pull", model)
+    last_emit = 0.0
+    last_pct = -1
+
+    def publish_progress(status: str, completed: int, total: int,
+                         error: str | None = None) -> None:
+        payload = {"kind": "pull", "id": model, "status": status,
+                  "completed": completed, "total": total}
+        if error is not None:
+            payload["error"] = error
+        broker.publish(GLOBAL_CHANNEL, "job_progress", payload)
+
+    try:
+        # A generous, pull-specific idle timeout (finding 2):
+        # MODEL_LIST_TIMEOUT (10s) is meant for a quick `list()` round
+        # trip, not a multi-GB download whose sha256-verify/manifest
+        # phases can go well past 10s without emitting a single chunk —
+        # that would abort a pull right near the end.
+        client = ollama.Client(host=db.effective_ollama_url(),
+                               timeout=config.MODEL_PULL_IDLE_TIMEOUT)
+        _register_client(job, client)
+        for chunk in client.pull(model, stream=True):
+            if _is_cancelled(job):
+                raise ocr_service.OCRCancelled("Cancelled by user")
+            status = getattr(chunk, "status", None) or ""
+            total = getattr(chunk, "total", None) or 0
+            completed = getattr(chunk, "completed", None) or 0
+            with _pull_lock:
+                entry["message"] = status
+                entry["completed"] = completed
+                entry["total"] = total
+            pct = int(completed * 100 / total) if total else -1
+            now = time.monotonic()
+            if now - last_emit >= 1.0 or pct != last_pct:
+                last_emit, last_pct = now, pct
+                publish_progress(status, completed, total)
+        with _pull_lock:
+            entry["status"] = "done"
+            entry["finished_at"] = time.monotonic()
+        ocr_service.invalidate_capabilities(model)
+        publish_progress("done", entry["completed"], entry["total"])
+    except ocr_service.OCRCancelled:
+        with _pull_lock:
+            entry["status"] = "cancelled"
+            entry["finished_at"] = time.monotonic()
+        publish_progress("cancelled", entry["completed"], entry["total"])
+    except Exception as exc:
+        if _is_cancelled(job):
+            # A force-closed connection from request_cancel_pull surfaces
+            # as a transport error, not OCRCancelled — report it as the
+            # cancellation it actually is.
+            with _pull_lock:
+                entry["status"] = "cancelled"
+                entry["finished_at"] = time.monotonic()
+            publish_progress("cancelled", entry["completed"], entry["total"])
+        else:
+            with _pull_lock:
+                entry["status"] = "error"
+                entry["error"] = str(exc)
+                entry["finished_at"] = time.monotonic()
+            publish_progress("error", entry["completed"], entry["total"], str(exc))
+    finally:
         _clear_cancel(job)
 
 

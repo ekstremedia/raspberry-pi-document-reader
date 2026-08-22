@@ -21,6 +21,7 @@ import pymupdf
 from PIL import Image
 
 import config
+import db
 
 EventCallback = Callable[[str, dict], None]
 
@@ -90,6 +91,37 @@ def unload_other_models(client: ollama.Client, keep: str,
                 emit("log", {"msg": f"Could not unload {name}: {exc}"})
 
 
+def unload_all(client: ollama.Client) -> list[str]:
+    """Evict every currently resident model — the Settings page's manual
+    "Unload now" button. Unlike ``unload_other_models`` there is nothing
+    to keep loaded: this is an explicit user action, not a per-job safety
+    net, so a failure to even list residents is raised rather than
+    swallowed (the caller reports it to the page).
+
+    Note (finding 16): ``ps()`` and the per-model ``generate(...,
+    keep_alive=0)`` calls below are not one atomic operation — a job
+    could in theory start and load a model into the exact window between
+    the two, and this function would then have no way of knowing it
+    needs unloading too. Acceptable and left as-is: this is a manual,
+    human-triggered action on a single-worker box, not a safety net, and
+    the window is a request or two wide at most.
+    """
+    try:
+        loaded = [(getattr(m, "model", None) or "") for m in client.ps().models]
+    except Exception as exc:
+        raise OCRServiceError(f"Could not list resident models: {exc}") from exc
+    unloaded = []
+    for name in loaded:
+        if not name:
+            continue
+        try:
+            client.generate(model=name, prompt="", keep_alive=0)
+            unloaded.append(name)
+        except Exception:
+            pass
+    return unloaded
+
+
 def tesseract_available() -> bool:
     try:
         # A non-zero exit means the binary is there but broken (a missing
@@ -101,6 +133,27 @@ def tesseract_available() -> bool:
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def tesseract_list_langs() -> list[str]:
+    """Installed Tesseract recognition languages (``tesseract
+    --list-langs``) — backs the Settings page's language checkboxes.
+    Its first line is a banner ("List of available languages..."), not a
+    language code; ``[]`` on any failure rather than raising, so a
+    missing/broken Tesseract just yields an empty checkbox list instead
+    of breaking the Settings page.
+    """
+    try:
+        result = subprocess.run(
+            ["tesseract", "--list-langs"], capture_output=True,
+            text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0:
+        return []
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    return sorted(line for line in lines[1:] if line)
 
 
 def make_thumbnail(image_path: Path, thumb_path: Path,
@@ -237,20 +290,87 @@ def model_capabilities(client: ollama.Client, model: str) -> list[str]:
     """Ollama's capability tags for a model ("vision", "thinking", ...).
 
     Cached: ``show()`` is a round-trip per model and the answer only
-    changes when a model is re-pulled.
+    changes when a model is re-pulled. Only a *successful* lookup is
+    cached (finding 12) — a transient ``show()`` failure (Ollama briefly
+    unreachable, say) would otherwise wedge every caller behind an empty
+    ``[]`` for the rest of the process; returning it uncached instead
+    lets the very next call retry.
     """
-    if model not in _capabilities_cache:
-        try:
-            info = client.show(model)
-            caps = list(getattr(info, "capabilities", None) or [])
-        except Exception:
-            caps = []
-        _capabilities_cache[model] = caps
-    return _capabilities_cache[model]
+    if model in _capabilities_cache:
+        return _capabilities_cache[model]
+    try:
+        info = client.show(model)
+        caps = list(getattr(info, "capabilities", None) or [])
+    except Exception:
+        return []
+    _capabilities_cache[model] = caps
+    return caps
 
 
 def model_supports_thinking(client: ollama.Client, model: str) -> bool:
     return "thinking" in model_capabilities(client, model)
+
+
+def invalidate_capabilities(model: str) -> None:
+    """Drop one model's cached capabilities — call after a successful
+    Settings pull or delete (Phase 5). The cache otherwise never expires,
+    so a freshly (re-)pulled model would keep showing whatever
+    capabilities (or lack of them) an earlier tag under the same name
+    had.
+    """
+    _capabilities_cache.pop(model, None)
+
+
+def invalidate_all_capabilities() -> None:
+    """Drop every cached capability — call when the ``ollama_url``
+    setting changes (finding 12): every cached entry may describe a
+    model on the *old* host, which the new host might not even have, or
+    might have under different capabilities.
+    """
+    _capabilities_cache.clear()
+
+
+def list_models_detailed(url: str) -> list[dict]:
+    """Installed models with on-disk size, capabilities, and residency —
+    backs the Settings page's Models section. A single ``ps()`` call
+    answers "which of these is resident" for every row at once, cheaper
+    than asking per model.
+    """
+    try:
+        client = ollama.Client(host=url, timeout=config.MODEL_LIST_TIMEOUT)
+        listing = client.list().models
+    except Exception as exc:
+        raise OCRServiceError(f"Could not fetch models from {url}: {exc}") from exc
+    resident: dict[str, str | None] = {}
+    try:
+        for m in client.ps().models:
+            name = getattr(m, "model", None)
+            if name:
+                expires = getattr(m, "expires_at", None)
+                # ISO 8601, not str(datetime)'s space-separated repr —
+                # settings.js needs something `new Date()` can parse
+                # reliably to compute a "unloads in ~N min" label
+                # (finding 15).
+                resident[name] = expires.isoformat() if expires else None
+    except Exception:
+        resident = {}
+    models = []
+    for item in listing:
+        name = (getattr(item, "model", None) or "").strip()
+        if not name:
+            continue
+        caps = model_capabilities(client, name)
+        size = getattr(item, "size", None) or 0
+        models.append({
+            "id": name,
+            "size_bytes": int(size),
+            "vision": "vision" in caps,
+            "thinking": "thinking" in caps,
+            "resident": name in resident,
+            "expires_at": resident.get(name),
+        })
+    models.sort(key=lambda m: m["id"].lower())
+    return models
 
 
 def _stats_from(chunk) -> dict:
@@ -402,7 +522,7 @@ def recognize_images(model: str, image_paths: list[Path],
     if not use_tesseract:
         try:
             client = ollama.Client(
-                host=config.OLLAMA_URL,
+                host=db.effective_ollama_url(),
                 timeout=config.OCR_STREAM_IDLE_TIMEOUT,
             )
         except Exception as exc:

@@ -13,6 +13,7 @@ from typing import Callable
 import ollama
 
 import config
+import db
 import ocr_service
 from ocr_service import OCRServiceError
 
@@ -143,7 +144,7 @@ def summarize(model: str, messages: list[dict], emit: EventCallback,
     """Stream a summary; returns (text, thinking, stats)."""
     try:
         client = ollama.Client(
-            host=config.OLLAMA_URL,
+            host=db.effective_ollama_url(),
             timeout=config.SUMMARY_STREAM_IDLE_TIMEOUT,
         )
     except Exception as exc:

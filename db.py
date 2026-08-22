@@ -1194,6 +1194,26 @@ def effective_queue_paused() -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
+def model_in_use(model: str) -> bool:
+    """True if any OCR run or summary still queued/in-flight references
+    ``model`` — the Settings "delete model" guard (Phase 5): pulling the
+    rug out from under a job that is about to load or is already using
+    this model would otherwise fail it with a confusing Ollama error
+    instead of a clear "can't delete, it's in use" one up front. The
+    worker's in-process pull registry is a separate check the caller
+    makes itself — this function only ever looks at DB-backed jobs.
+    """
+    row = get_conn().execute(
+        "SELECT"
+        " (SELECT COUNT(*) FROM ocr_runs"
+        "   WHERE model = ? AND status IN ('queued', 'rendering', 'ocr')) +"
+        " (SELECT COUNT(*) FROM summaries"
+        "   WHERE model = ? AND status IN ('queued', 'running')) AS n",
+        (model, model),
+    ).fetchone()
+    return row["n"] > 0
+
+
 # ------------------------------------------------------------- summaries
 
 

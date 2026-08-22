@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}About · Pi Document Reader{% endblock %}
+{% block content %}
+<h1>About this box</h1>
+<p class="settings-hint">
+  Live snapshot, polled every 5 s. Ollama keeps a model resident for five
+  minutes after use and this Pi has 7.9&nbsp;GB of RAM plus 2&nbsp;GB of
+  zram — <strong>two models must never be resident together</strong>. See
+  <code>docs/memory-and-crashes.md</code> in the repo for the numbers behind that rule.
+</p>
+
+<div class="about-grid" id="about-grid">
+  <section class="panel about-col">
+    <h3>System</h3>
+    <dl class="about-dl" id="about-system"></dl>
+  </section>
+  <section class="panel about-col">
+    <h3>Resources</h3>
+    <dl class="about-dl" id="about-resources"></dl>
+  </section>
+  <section class="panel about-col">
+    <h3>Health</h3>
+    <dl class="about-dl" id="about-health"></dl>
+  </section>
+  <section class="panel about-col">
+    <h3>Services</h3>
+    <dl class="about-dl" id="about-services"></dl>
+  </section>
+</div>
+
+<div id="about-data" hidden data-system-url="{{ url_for('main.api_system') }}"></div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/about.js') }}"></script>
+{% endblock %}

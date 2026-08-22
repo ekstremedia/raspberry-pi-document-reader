@@ -7,7 +7,9 @@ import queue
 import re
 import shutil
 from datetime import datetime
+from urllib.parse import urlparse
 
+import ollama
 from flask import (
     Blueprint, Response, abort, jsonify, redirect, render_template,
     request, send_file, url_for,
@@ -19,6 +21,7 @@ import db
 import doc_stats
 import ocr_service
 import summarizer
+import system_info
 import worker
 from events import GLOBAL_CHANNEL, broker
 
@@ -31,16 +34,17 @@ def index():
         "index.html",
         documents=db.list_documents(),
         dpi_options=config.DPI_OPTIONS,
-        default_dpi=config.DEFAULT_DPI,
+        default_dpi=db.effective_default_dpi(),
     )
 
 
 @bp.get("/api/models")
 def api_models():
     """OCR engines by default; ``?kind=text`` lists summary-capable models."""
+    url = db.effective_ollama_url()
     if request.args.get("kind") == "text":
         try:
-            models = summarizer.list_text_models()
+            models = summarizer.list_text_models(url)
         except ocr_service.OCRServiceError:
             models = []
         for index, model in enumerate(models):
@@ -54,7 +58,7 @@ def api_models():
         return jsonify({"models": models})
 
     try:
-        models = ocr_service.list_models()
+        models = ocr_service.list_models(url)
     except ocr_service.OCRServiceError:
         models = []
     entries = []
@@ -64,8 +68,9 @@ def api_models():
             "label": "Tesseract — fast (no tables)",
         })
     entries.extend({"id": m, "label": m} for m in models)
+    default_model = db.effective_default_model()
     for entry in entries:
-        entry["default"] = entry["id"] == config.DEFAULT_MODEL
+        entry["default"] = entry["id"] == default_model
         if entry["default"]:
             entry["label"] += " (default)"
     return jsonify({"models": entries})
@@ -726,6 +731,7 @@ def jobs_page():
 def api_jobs():
     return jsonify({
         "jobs": db.list_jobs(),
+        "pulls": worker.list_pulls(),
         "queue_paused": db.effective_queue_paused(),
     })
 
@@ -757,6 +763,7 @@ def jobs_events():
         try:
             yield sse("snapshot", {
                 "jobs": db.list_jobs(),
+                "pulls": worker.list_pulls(),
                 "queue_paused": db.effective_queue_paused(),
             })
             while True:
@@ -778,3 +785,253 @@ def jobs_events():
             "Connection": "keep-alive",
         },
     )
+
+
+# --------------------------------------------------------------- settings
+
+# Ollama model names (e.g. "qwen3:0.6b", "myuser/mymodel:tag") — used to
+# validate both a pull request and a delete route's path segment before
+# either ever reaches the ollama client, since neither is a shell
+# command but a typo'd/hostile value should still never reach Ollama's
+# own API unexamined.
+_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+def _valid_model_name(name: str) -> bool:
+    return bool(name) and not name.startswith("-") and bool(_MODEL_NAME_RE.match(name))
+
+
+# The only keys POST /api/settings will ever write — anything else is a
+# 400, not a silently-ignored typo.
+_SETTINGS_KEYS = {
+    "ollama_url", "default_dpi", "default_model", "tesseract_langs",
+    "default_output_language",
+}
+
+
+def _effective_settings_dict() -> dict:
+    return {
+        "ollama_url": db.effective_ollama_url(),
+        "default_dpi": db.effective_default_dpi(),
+        "default_model": db.effective_default_model(),
+        "tesseract_langs": db.effective_tesseract_langs(),
+        "default_output_language": db.effective_default_output_language(),
+    }
+
+
+@bp.get("/settings")
+def settings_page():
+    selected_langs = set(
+        (db.effective_tesseract_langs() or "").split("+")) - {""}
+    return render_template(
+        "settings.html",
+        ollama_url=db.effective_ollama_url(),
+        dpi_options=config.DPI_OPTIONS,
+        default_dpi=db.effective_default_dpi(),
+        default_model=db.effective_default_model(),
+        available_langs=ocr_service.tesseract_list_langs(),
+        selected_langs=selected_langs,
+        default_output_language=db.effective_default_output_language(),
+    )
+
+
+@bp.post("/api/settings")
+def api_settings():
+    """Accepts a partial dict of known setting keys; validates each key
+    present, writes only the ones that pass, and applies to new jobs
+    without a restart — every job/request re-reads the ``effective_*()``
+    accessors itself rather than caching config at boot."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Expected a JSON object body."}), 400
+    unknown = set(payload) - _SETTINGS_KEYS
+    if unknown:
+        return jsonify({
+            "error": f"Unknown setting(s): {', '.join(sorted(unknown))}"
+        }), 400
+
+    updates: dict[str, str | None] = {}
+
+    if "default_dpi" in payload:
+        try:
+            dpi = int(payload["default_dpi"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "default_dpi must be a number."}), 400
+        if dpi not in config.DPI_OPTIONS:
+            return jsonify({
+                "error": f"default_dpi must be one of {config.DPI_OPTIONS}."
+            }), 400
+        updates["default_dpi"] = str(dpi)
+
+    if "ollama_url" in payload:
+        url = (payload["ollama_url"] or "").strip()
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return jsonify({
+                "error": "ollama_url must be a valid http(s) URL."
+            }), 400
+        updates["ollama_url"] = url.rstrip("/")
+
+    if "default_model" in payload:
+        model = (payload["default_model"] or "").strip()
+        if not _valid_model_name(model):
+            return jsonify({
+                "error": "default_model is not a valid model name."
+            }), 400
+        updates["default_model"] = model
+
+    if "tesseract_langs" in payload:
+        raw = payload["tesseract_langs"]
+        if isinstance(raw, list):
+            codes = [str(c).strip() for c in raw if str(c).strip()]
+        else:
+            codes = [c.strip() for c in str(raw or "").split("+") if c.strip()]
+        if not codes:
+            return jsonify({
+                "error": "Pick at least one Tesseract language."
+            }), 400
+        available = set(ocr_service.tesseract_list_langs())
+        # An empty ``available`` means tesseract --list-langs itself
+        # failed (missing binary, e.g. in a dev/test environment) — skip
+        # the subset check rather than reject every value on a box that
+        # cannot answer the question either way.
+        invalid = [c for c in codes if available and c not in available]
+        if invalid:
+            return jsonify({
+                "error": f"Unknown Tesseract language(s): {', '.join(invalid)}"
+            }), 400
+        updates["tesseract_langs"] = "+".join(codes)
+
+    if "default_output_language" in payload:
+        lang = (payload["default_output_language"] or "").strip()
+        updates["default_output_language"] = lang or None
+
+    for key, value in updates.items():
+        db.set_setting(key, value)
+
+    if "ollama_url" in updates:
+        # Every cached capability may describe a model on the *old*
+        # host — the new one might not even have it, or might answer
+        # differently (finding 12).
+        ocr_service.invalidate_all_capabilities()
+
+    return jsonify({"ok": True, "settings": _effective_settings_dict()})
+
+
+@bp.get("/api/settings/models")
+def api_settings_models():
+    try:
+        models = ocr_service.list_models_detailed(db.effective_ollama_url())
+    except ocr_service.OCRServiceError as exc:
+        return jsonify({"error": str(exc), "models": []}), 502
+    return jsonify({"models": models})
+
+
+@bp.post("/api/settings/models/pull")
+def api_pull_model():
+    payload = request.get_json(silent=True) or request.form
+    model = (payload.get("model") or "").strip()
+    if not _valid_model_name(model):
+        return jsonify({
+            "error": "Enter a valid model name (e.g. qwen3:0.6b)."
+        }), 400
+    try:
+        worker.enqueue_pull(model)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify({"ok": True, "model": model}), 202
+
+
+@bp.post("/api/settings/models/<path:model>/pull/stop")
+def api_stop_pull(model):
+    """404s an unrecognized model name or one with no queued/running
+    pull (finding 8) — without this, an arbitrary string would still
+    return 200 while permanently growing ``worker._cancelled`` for a job
+    that never existed."""
+    if not _valid_model_name(model):
+        abort(404)
+    pull = worker.pull_status(model)
+    if pull is None or pull["status"] not in ("queued", "running"):
+        abort(404)
+    worker.request_cancel_pull(model)
+    return jsonify({"ok": True})
+
+
+@bp.post("/api/settings/models/<path:model>/delete")
+def api_delete_model(model):
+    """Refuses while ``model`` is referenced by a queued/running OCR run
+    or summary, is itself mid-pull, or is the current default OCR model
+    (finding 7) — deleting out from under an in-flight job, or out from
+    under the upload form's own default, would otherwise fail confusingly
+    instead of with a clear reason up front."""
+    if not _valid_model_name(model):
+        abort(404)
+    if model == db.effective_default_model():
+        return jsonify({
+            "error": f"{model} is the default OCR model — change the "
+                     "default in Pages first."
+        }), 409
+    if db.model_in_use(model):
+        return jsonify({
+            "error": f"{model} is used by a queued or running job."
+        }), 409
+    pull = worker.pull_status(model)
+    if pull is not None and pull["status"] in ("queued", "running"):
+        return jsonify({"error": f"{model} is currently being pulled."}), 409
+    try:
+        client = ollama.Client(host=db.effective_ollama_url(),
+                               timeout=config.MODEL_LIST_TIMEOUT)
+        client.delete(model)
+    except Exception as exc:
+        return jsonify({"error": f"Could not delete {model}: {exc}"}), 502
+    ocr_service.invalidate_capabilities(model)
+    return jsonify({"ok": True})
+
+
+@bp.post("/api/settings/models/unload")
+def api_unload_models():
+    """'Unload now' — evicts every currently resident model via the same
+    zero-``keep_alive`` trick the OCR/summary paths use before loading a
+    model, just triggered manually instead of automatically before a
+    job."""
+    try:
+        client = ollama.Client(host=db.effective_ollama_url(),
+                               timeout=config.MODEL_LIST_TIMEOUT)
+        unloaded = ocr_service.unload_all(client)
+    except ocr_service.OCRServiceError as exc:
+        return jsonify({"error": str(exc)}), 502
+    return jsonify({"ok": True, "unloaded": unloaded})
+
+
+@bp.post("/api/settings/ollama/test")
+def api_test_ollama():
+    """Probes the given (or, if omitted, the currently effective) Ollama
+    host and reports its version — the Settings page's 'test connection'
+    button."""
+    payload = request.get_json(silent=True) or request.form
+    url = (payload.get("url") or "").strip() or db.effective_ollama_url()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return jsonify({"ok": False, "error": "Not a valid http(s) URL."}), 400
+    try:
+        client = ollama.Client(host=url, timeout=5)
+        resp = client._client.get("/api/version")
+        if resp.status_code != 200:
+            return jsonify({"ok": False, "error": f"HTTP {resp.status_code}"}), 502
+        version = resp.json().get("version")
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    return jsonify({"ok": True, "version": version})
+
+
+# ------------------------------------------------------------------ about
+
+
+@bp.get("/about")
+def about_page():
+    return render_template("about.html")
+
+
+@bp.get("/api/system")
+def api_system():
+    return jsonify(system_info.snapshot(db.effective_ollama_url()))

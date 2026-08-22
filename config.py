@@ -29,6 +29,11 @@ THUMBNAIL_MAX_SIDE = 300
 
 # Seconds. Model listing should fail fast.
 MODEL_LIST_TIMEOUT = 10
+# Seconds. A model pull can go tens of minutes without emitting a chunk
+# during its sha256-verify/manifest phases on a multi-GB model — MODEL_
+# LIST_TIMEOUT (10s) is far too tight for that and would abort a pull
+# right near the end. Generous on purpose.
+MODEL_PULL_IDLE_TIMEOUT = 300
 # Seconds of silence between stream chunks before a page request is
 # considered stuck. On this CPU the GLM-OCR vision prefill alone can take
 # several minutes before the first token arrives, so this must be generous.

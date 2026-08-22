@@ -49,6 +49,106 @@
     return p.total ? `${phase}: page ${p.current}/${p.total}` : phase;
   }
 
+  // Pulls (Phase 5) are not ocr_runs/summaries rows — they come from
+  // worker.py's in-process registry via /api/jobs' "pulls" list and the
+  // same "pull"-kind job_* events, not db.list_jobs(). Rendered as
+  // regular-looking rows with no document link and a download-style
+  // progress bar instead of a status badge's usual metrics text.
+  function pullProgressText(p) {
+    if (p.status === "queued") return "queued";
+    if (p.status === "done") return "done";
+    if (p.status === "error") return p.error || "error";
+    if (p.status === "cancelled") return "stopped";
+    if (p.total) {
+      const pct = Math.min(100, Math.round((p.completed / p.total) * 100));
+      return `${p.message || p.status || "pulling"} ${pct}%`;
+    }
+    return p.message || p.status || "pulling…";
+  }
+
+  // finding 6: the same .bar/.bar-fill progress bar settings.js builds
+  // for a pull, not text alone — the plan wants a bar on both pages.
+  function pullBarPercent(p) {
+    if (p.status === "done") return 100;
+    if (!p.total) return 0;
+    return Math.min(100, Math.round((p.completed / p.total) * 100));
+  }
+
+  function buildPullProgress(pull) {
+    const wrap = document.createElement("div");
+    wrap.className = "job-meta job-pull-progress";
+    wrap.dataset.role = "meta";
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    const fill = document.createElement("div");
+    fill.className = "bar-fill";
+    fill.style.width = pullBarPercent(pull) + "%";
+    bar.appendChild(fill);
+    wrap.appendChild(bar);
+    const label = document.createElement("span");
+    label.className = "bar-label";
+    label.textContent = pullProgressText(pull);
+    wrap.appendChild(label);
+    return wrap;
+  }
+
+  function updatePullProgress(wrap, pull) {
+    const fill = wrap.querySelector(".bar-fill");
+    const label = wrap.querySelector(".bar-label");
+    if (fill) fill.style.width = pullBarPercent(pull) + "%";
+    if (label) label.textContent = pullProgressText(pull);
+  }
+
+  function renderPullRow(pull) {
+    const row = document.createElement("div");
+    const active = pull.status === "queued" || pull.status === "running";
+    row.className = "job-row" + (active ? " job-active" : "");
+    row.dataset.jobKey = jobKey("pull", pull.id);
+
+    const time = document.createElement("span");
+    time.className = "job-time";
+    time.textContent = "–";
+    row.appendChild(time);
+
+    const doc = document.createElement("span");
+    doc.className = "job-doc";
+    doc.textContent = "(model pull)";
+    row.appendChild(doc);
+
+    const kind = document.createElement("span");
+    kind.className = "job-kind";
+    kind.textContent = "Pull";
+    row.appendChild(kind);
+
+    const model = document.createElement("span");
+    model.className = "job-model";
+    model.textContent = pull.model;
+    model.title = pull.model;
+    row.appendChild(model);
+
+    const status = document.createElement("span");
+    status.className = "badge badge-" + (pull.status === "running" ? "ocr" : pull.status);
+    status.textContent = pull.status;
+    row.appendChild(status);
+
+    row.appendChild(buildPullProgress(pull));
+
+    const actions = document.createElement("div");
+    actions.className = "job-actions";
+    if (active) {
+      const stop = document.createElement("button");
+      stop.className = "btn btn-danger-ghost";
+      stop.textContent = "■ Stop";
+      stop.addEventListener("click", () => {
+        if (!confirm("Stop this pull?")) return;
+        post(`${root}api/settings/models/${encodeURIComponent(pull.model)}/pull/stop`).then(fetchJobs);
+      });
+      actions.appendChild(stop);
+    }
+    row.appendChild(actions);
+    return row;
+  }
+
   function metricsText(job) {
     if (isActive(job)) {
       if (job.status === "queued") return "waiting…";
@@ -179,14 +279,16 @@
     pauseBtn.dataset.paused = state.queue_paused ? "1" : "";
 
     rowsEl.innerHTML = "";
-    if (!state.jobs || !state.jobs.length) {
+    const pulls = state.pulls || [];
+    if ((!state.jobs || !state.jobs.length) && !pulls.length) {
       const empty = document.createElement("p");
       empty.className = "jobs-empty";
       empty.textContent = "No jobs yet.";
       rowsEl.appendChild(empty);
       return;
     }
-    for (const job of state.jobs) rowsEl.appendChild(renderRow(job));
+    for (const pull of pulls) rowsEl.appendChild(renderPullRow(pull));
+    for (const job of state.jobs || []) rowsEl.appendChild(renderRow(job));
   }
 
   // A slow fetchJobs() resolving after a newer one (or a fresher SSE
@@ -228,6 +330,20 @@
   );
   es.addEventListener("job_progress", (e) => {
     const d = JSON.parse(e.data);
+    if (d.kind === "pull") {
+      // job_finished (fired generically for every kind) already triggers
+      // a fetchJobs() re-render on completion; this only patches the
+      // progress bar in between, mirroring the OCR/summary branch below.
+      const row = rowsEl.querySelector(`[data-job-key="${jobKey("pull", d.id)}"]`);
+      const meta = row && row.querySelector('[data-role="meta"]');
+      if (meta) {
+        updatePullProgress(meta, {
+          status: d.status, completed: d.completed, total: d.total,
+          message: d.status, error: d.error,
+        });
+      }
+      return;
+    }
     progress[jobKey(d.kind, d.id)] = d;
     const row = rowsEl.querySelector(`[data-job-key="${jobKey(d.kind, d.id)}"]`);
     const meta = row && row.querySelector('[data-role="meta"]');

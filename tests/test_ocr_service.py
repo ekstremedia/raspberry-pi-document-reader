@@ -262,3 +262,85 @@ def test_recognize_images_tesseract_defaults_langs_when_none_given(
         lambda *a: None,
     )
     assert calls[0][-1] == ocr_service.config.TESSERACT_LANGS
+
+
+# ------------------------------------------------------- tesseract_list_langs
+
+
+def test_tesseract_list_langs_strips_banner_line(monkeypatch):
+    """`tesseract --list-langs`'s first line is a banner ("List of
+    available languages...."), not a language code — it must never leak
+    into the Settings page's checkbox list."""
+    class FakeResult:
+        returncode = 0
+        stdout = "List of available languages (3):\neng\nnor\nosd\n"
+
+    monkeypatch.setattr(ocr_service.subprocess, "run",
+                        lambda *a, **k: FakeResult())
+    assert ocr_service.tesseract_list_langs() == ["eng", "nor", "osd"]
+
+
+def test_tesseract_list_langs_empty_on_nonzero_exit(monkeypatch):
+    class FakeResult:
+        returncode = 1
+        stdout = ""
+
+    monkeypatch.setattr(ocr_service.subprocess, "run",
+                        lambda *a, **k: FakeResult())
+    assert ocr_service.tesseract_list_langs() == []
+
+
+def test_tesseract_list_langs_empty_when_binary_missing(monkeypatch):
+    def raise_missing(*a, **k):
+        raise FileNotFoundError("no such file")
+
+    monkeypatch.setattr(ocr_service.subprocess, "run", raise_missing)
+    assert ocr_service.tesseract_list_langs() == []
+
+
+# --------------------------------------------------------- capabilities cache
+
+
+class _FakeShowClient:
+    def __init__(self, responses):
+        self._responses = list(responses)
+
+    def show(self, model):
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class _FakeShowInfo:
+    def __init__(self, capabilities):
+        self.capabilities = capabilities
+
+
+def test_model_capabilities_caches_a_successful_lookup(monkeypatch):
+    ocr_service._capabilities_cache.clear()
+    client = _FakeShowClient([_FakeShowInfo(["vision"])])
+    assert ocr_service.model_capabilities(client, "m") == ["vision"]
+    # Second call must not touch client.show() again — cached.
+    assert ocr_service.model_capabilities(client, "m") == ["vision"]
+    ocr_service._capabilities_cache.clear()
+
+
+def test_model_capabilities_does_not_cache_a_failed_lookup(monkeypatch):
+    """finding 12: a transient show() failure must not wedge every
+    later caller behind an empty [] for the rest of the process — the
+    very next call retries instead of trusting the cache."""
+    ocr_service._capabilities_cache.clear()
+    client = _FakeShowClient([RuntimeError("boom"), _FakeShowInfo(["thinking"])])
+    assert ocr_service.model_capabilities(client, "m") == []
+    assert "m" not in ocr_service._capabilities_cache
+    assert ocr_service.model_capabilities(client, "m") == ["thinking"]
+    assert ocr_service._capabilities_cache["m"] == ["thinking"]
+    ocr_service._capabilities_cache.clear()
+
+
+def test_invalidate_all_capabilities_clears_the_whole_cache():
+    ocr_service._capabilities_cache["a"] = ["vision"]
+    ocr_service._capabilities_cache["b"] = ["thinking"]
+    ocr_service.invalidate_all_capabilities()
+    assert ocr_service._capabilities_cache == {}
