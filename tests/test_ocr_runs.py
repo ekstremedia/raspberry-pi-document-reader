@@ -386,3 +386,67 @@ def test_requeue_stale_runs_sweeps_documents_with_no_run_or_stale_pointer(fresh_
     assert doc2["error"] == "Interrupted by a server restart"
     # The run itself (already 'done') is untouched by the doc-level sweep.
     assert db.get_ocr_run(run_b)["status"] == "done"
+
+
+# ---------------------------------------------------------- set_active_run
+
+
+def test_set_active_run_switches_to_a_done_run(fresh_db):
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    run1 = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.finish_ocr_run(run1)
+    db.set_document_status(doc_id, "done")
+    run2 = db.create_ocr_run_and_activate(
+        doc_id, "ollama", "qwen2.5vl:3b", 300, None)
+    db.finish_ocr_run(run2)
+    db.set_document_status(doc_id, "done")
+    assert db.get_document(doc_id)["active_run_id"] == run2
+
+    assert db.set_active_run(doc_id, run1) is True
+    doc = db.get_document(doc_id)
+    assert doc["active_run_id"] == run1
+    assert doc["model"] == "tesseract"
+    assert doc["dpi"] == 150
+    assert doc["status"] == "done"
+
+
+def test_set_active_run_false_while_document_has_something_in_flight(fresh_db):
+    """finding 1: activating an older 'done' run while the document
+    itself is mid-job (a newer run queued/rendering/ocr) must not flip
+    documents.status back to 'done' out from under the worker."""
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    run1 = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.finish_ocr_run(run1)
+    db.set_document_status(doc_id, "done")
+
+    run2 = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    assert db.get_document(doc_id)["status"] == "queued"
+
+    assert db.set_active_run(doc_id, run1) is False
+    doc = db.get_document(doc_id)
+    assert doc["active_run_id"] == run2
+    assert doc["status"] == "queued"
+
+
+def test_set_active_run_false_for_run_of_another_document(fresh_db):
+    doc1 = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    doc2 = db.create_document("b.pdf", ".pdf", "tesseract", 150)
+    run1 = db.create_ocr_run_and_activate(
+        doc1, "tesseract", "tesseract", 150, "nor+eng")
+    db.finish_ocr_run(run1)
+    db.set_document_status(doc1, "done")
+
+    assert db.set_active_run(doc2, run1) is False
+    assert db.get_document(doc2)["active_run_id"] is None
+
+
+def test_set_active_run_false_for_run_not_done(fresh_db):
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    # run_id is still 'queued'
+
+    assert db.set_active_run(doc_id, run_id) is False

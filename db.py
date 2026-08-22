@@ -930,6 +930,65 @@ def delete_ocr_run(run_id: int) -> dict:
         return {"reconciled": True, "doc_id": doc_id, "promoted_run_id": None}
 
 
+def get_run_pages(run_id: int) -> list[sqlite3.Row]:
+    """Every page row for a specific run, regardless of whether it is the
+    document's active run — the run-keyed counterpart to ``get_pages``,
+    used by the Text-tab run selector and the AI-tab compare view."""
+    return get_conn().execute(
+        "SELECT page_no, status, text, prompt_tokens, eval_tokens, ms"
+        " FROM run_pages WHERE run_id = ? ORDER BY page_no",
+        (run_id,),
+    ).fetchall()
+
+
+def set_active_run(doc_id: int, run_id: int) -> bool:
+    """Make ``run_id`` the document's active run — only if it belongs to
+    this document, has finished ('done'), AND the document itself is not
+    mid-job ('done'/'error' only). Mirrors ``documents.status``/``model``/
+    ``dpi`` from it, the same fields ``delete_ocr_run``'s promotion path
+    keeps in sync. Callers with filesystem access (routes.activate_run)
+    still owe ``result.md`` a rewrite from this run's pages — this only
+    touches the database.
+
+    Conditioned atomically on ``documents.status`` inside the same
+    transaction as the read (``BEGIN IMMEDIATE``, mirroring
+    ``create_ocr_run_and_activate``): without this, activating an older
+    'done' run while a new run is mid-flight would flip
+    ``documents.status`` back to 'done' out from under the worker, which
+    later finishes the in-flight run and rewrites ``result.md`` from it
+    while ``active_run_id`` now points at the older run instead — a
+    activate-vs-new-run race, not just a check-then-act one, so a plain
+    read-then-UPDATE (racing against the worker's own status writes) is
+    not enough. Returns ``False`` (no-op) if the run does not qualify or
+    the document has anything in flight.
+    """
+    conn = get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        run = conn.execute(
+            "SELECT id, model, dpi FROM ocr_runs WHERE id = ? AND doc_id = ?"
+            " AND status = 'done'",
+            (run_id, doc_id),
+        ).fetchone()
+        if run is None:
+            conn.rollback()
+            return False
+        updated = conn.execute(
+            "UPDATE documents SET active_run_id = ?, status = 'done',"
+            " error = NULL, model = ?, dpi = COALESCE(?, dpi) WHERE id = ?"
+            " AND status IN ('done', 'error')",
+            (run["id"], run["model"], run["dpi"], doc_id),
+        )
+        if updated.rowcount == 0:
+            conn.rollback()
+            return False
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def get_run_page_texts(run_id: int) -> list[str]:
     """Ordered page texts for a run — used to rebuild ``result.md`` when
     ``delete_ocr_run`` promotes an older run back to active (a page with

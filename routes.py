@@ -16,6 +16,7 @@ from werkzeug.utils import secure_filename
 
 import config
 import db
+import doc_stats
 import ocr_service
 import summarizer
 import worker
@@ -163,10 +164,45 @@ def _elapsed(started: str | None, finished: str | None) -> str | None:
     return f"{seconds // 3600} h {(seconds % 3600) // 60} min"
 
 
+def _fmt_s_per_page(value: float | None) -> str | None:
+    return f"{value:.2f} s/page" if value is not None else None
+
+
+def _document_stats(doc, runs) -> dict:
+    """Details-tab statistics: on-disk footprint plus render/OCR
+    seconds-per-page from the active run, if any. Byte counts stay raw
+    (tested directly); human-readable strings are precomputed here too so
+    the template needs no custom Jinja filters."""
+    footprint = doc_stats.storage_footprint(worker.doc_dir(doc["id"]))
+    active_run = next(
+        (r for r in runs if r["id"] == doc["active_run_id"]), None)
+    render_s_per_page = doc_stats.seconds_per_page(
+        active_run["render_ms"] if active_run else None, doc["page_count"])
+    ocr_s_per_page = doc_stats.seconds_per_page(
+        active_run["ocr_ms"] if active_run else None, doc["page_count"])
+    return {
+        **footprint,
+        "runs_count": len(runs),
+        "render_s_per_page": render_s_per_page,
+        "ocr_s_per_page": ocr_s_per_page,
+        "original_human": doc_stats.format_bytes(footprint["original_bytes"]),
+        "pages_human": doc_stats.format_bytes(footprint["pages_bytes"]),
+        "thumbs_human": doc_stats.format_bytes(footprint["thumbs_bytes"]),
+        "render_ms": active_run["render_ms"] if active_run else None,
+        "ocr_ms": active_run["ocr_ms"] if active_run else None,
+        "render_s_per_page_human": _fmt_s_per_page(render_s_per_page),
+        "ocr_s_per_page_human": _fmt_s_per_page(ocr_s_per_page),
+    }
+
+
 @bp.get("/doc/<int:doc_id>")
 def document(doc_id):
     doc = _get_doc_or_404(doc_id)
     ahead = db.queue_ahead(doc_id) if doc["status"] == "queued" else 0
+    runs = db.list_ocr_runs(doc_id)
+    summary_rows = db.list_summaries(doc_id)
+    stats = _document_stats(doc, runs)
+    stats["summaries_count"] = len(summary_rows)
     return render_template(
         "document.html", doc=doc, pages=db.get_pages(doc_id),
         queue_ahead=ahead, queue_paused=db.effective_queue_paused(),
@@ -175,6 +211,8 @@ def document(doc_id):
         presets=config.SUMMARY_PRESETS,
         default_preset=config.DEFAULT_SUMMARY_PRESET,
         profile_pages=config.SUMMARY_PROFILE_PAGES,
+        dpi_options=config.DPI_OPTIONS,
+        runs=runs, summaries=summary_rows, stats=stats,
     )
 
 
@@ -213,6 +251,7 @@ def events(doc_id):
                     "error": doc["error"],
                     "page_count": doc["page_count"],
                     "model": doc["model"],
+                    "active_run_id": doc["active_run_id"],
                 },
                 "pages": [
                     {"page_no": p["page_no"], "status": p["status"],
@@ -427,6 +466,22 @@ def _conflict(doc_id, message):
     abort(409, message)
 
 
+@bp.get("/doc/<int:doc_id>/runs")
+def list_runs(doc_id):
+    """JSON list of every OCR run for this document, newest first — the
+    AI tab's run list re-fetches this after any run's status/metrics
+    change (SSE events only carry a handful of fields, not the full
+    row). Mirrors the existing ``GET /doc/<id>/summaries``. Carries
+    ``active_run_id`` too, so the client can re-sync its own notion of
+    which run is active (e.g. after deleting the active run promotes a
+    different one) without a full page reload."""
+    doc = _get_doc_or_404(doc_id)
+    return jsonify({
+        "runs": [dict(r) for r in db.list_ocr_runs(doc_id)],
+        "active_run_id": doc["active_run_id"],
+    })
+
+
 @bp.post("/doc/<int:doc_id>/runs")
 def new_run(doc_id):
     """Start a fresh, independent OCR attempt on this document.
@@ -488,6 +543,137 @@ def delete_run(doc_id, run_id):
     if result.get("reconciled"):
         worker.reconcile_deleted_run(result["doc_id"], result["promoted_run_id"])
     return jsonify({"ok": True})
+
+
+@bp.get("/doc/<int:doc_id>/run/<int:run_id>/pages")
+def run_pages(doc_id, run_id):
+    """One run's per-page text/metrics, regardless of whether it is the
+    document's active run — feeds the Text-tab run selector and the
+    AI-tab compare view."""
+    row = db.get_ocr_run(run_id)
+    if row is None or row["doc_id"] != doc_id:
+        abort(404)
+    return jsonify({
+        "run": dict(row),
+        "pages": [
+            {"page_no": p["page_no"], "status": p["status"],
+             "text": p["text"] or "", "prompt_tokens": p["prompt_tokens"],
+             "eval_tokens": p["eval_tokens"], "ms": p["ms"]}
+            for p in db.get_run_pages(run_id)
+        ],
+    })
+
+
+@bp.post("/doc/<int:doc_id>/run/<int:run_id>/activate")
+def activate_run(doc_id, run_id):
+    """Make a non-active but finished run the one shown live: moves
+    ``active_run_id``, mirrors ``documents.status``/``model``/``dpi``, and
+    rewrites ``result.md`` from this run's pages so future summaries
+    source from it too.
+
+    Refuses outright while the document has anything in flight (finding
+    1): activating an older run mid-job would otherwise flip
+    ``documents.status`` back to 'done' while the worker is still writing
+    the in-flight run's pages, and the worker's own finish would then
+    rewrite ``result.md`` from that run while ``active_run_id`` points
+    elsewhere. The status check here is only the fast path — the same
+    predicate is re-checked atomically inside ``db.set_active_run``.
+    """
+    doc = _get_doc_or_404(doc_id)
+    row = db.get_ocr_run(run_id)
+    if row is None or row["doc_id"] != doc_id:
+        abort(404)
+    # 404s (not this document's run) must win over 409 (this document is
+    # mid-job) — checked in that order.
+    if doc["status"] not in ("done", "error"):
+        return _conflict(doc_id, _STILL_PROCESSING)
+    if row["status"] != "done":
+        return _conflict(doc_id, "Only a finished run can be made active.")
+    if not db.set_active_run(doc_id, run_id):
+        return _conflict(doc_id, _STILL_PROCESSING)
+    texts = db.get_run_page_texts(run_id)
+    ocr_service.save_markdown_atomic(
+        worker.doc_dir(doc_id) / "result.md", "\n\n".join(texts))
+    if _wants_json():
+        return jsonify({"ok": True, "run": dict(db.get_ocr_run(run_id))})
+    return redirect(url_for("main.document", doc_id=doc_id), code=303)
+
+
+def _parse_rating(payload) -> tuple[int | None, str | None]:
+    """(rating, error) — ``None`` clears the rating; anything else must
+    be an integer 1-5."""
+    raw = payload.get("rating")
+    if raw in (None, ""):
+        return None, None
+    try:
+        rating = int(raw)
+    except (TypeError, ValueError):
+        return None, "Rating must be a number from 1 to 5."
+    if not (1 <= rating <= 5):
+        return None, "Rating must be a number from 1 to 5."
+    return rating, None
+
+
+@bp.post("/doc/<int:doc_id>/run/<int:run_id>/rating")
+def set_run_rating_route(doc_id, run_id):
+    row = db.get_ocr_run(run_id)
+    if row is None or row["doc_id"] != doc_id:
+        abort(404)
+    payload = request.get_json(silent=True) or request.form
+    rating, error = _parse_rating(payload)
+    if error:
+        return jsonify({"error": error}), 400
+    db.set_run_rating(run_id, rating)
+    return jsonify({"ok": True, "rating": rating})
+
+
+_NOTES_MAX_LEN = 500
+
+
+def _parse_notes(payload) -> tuple[str | None, str | None]:
+    """(notes, error) — the "notes" key must be present at all (a
+    missing key is a client bug, not "clear the notes"; ``null``/``""``
+    both explicitly clear); truncated server-side to
+    ``_NOTES_MAX_LEN`` regardless of the client's own maxlength."""
+    if "notes" not in payload:
+        return None, "Missing 'notes' field."
+    notes = (payload.get("notes") or "").strip()[:_NOTES_MAX_LEN] or None
+    return notes, None
+
+
+@bp.post("/doc/<int:doc_id>/run/<int:run_id>/notes")
+def set_run_notes_route(doc_id, run_id):
+    row = db.get_ocr_run(run_id)
+    if row is None or row["doc_id"] != doc_id:
+        abort(404)
+    payload = request.get_json(silent=True) or request.form
+    notes, error = _parse_notes(payload)
+    if error:
+        return jsonify({"error": error}), 400
+    db.set_run_notes(run_id, notes)
+    return jsonify({"ok": True, "notes": notes})
+
+
+@bp.post("/doc/<int:doc_id>/summary/<int:summary_id>/rating")
+def set_summary_rating_route(doc_id, summary_id):
+    _get_summary_or_404(doc_id, summary_id)
+    payload = request.get_json(silent=True) or request.form
+    rating, error = _parse_rating(payload)
+    if error:
+        return jsonify({"error": error}), 400
+    db.set_summary_rating(summary_id, rating)
+    return jsonify({"ok": True, "rating": rating})
+
+
+@bp.post("/doc/<int:doc_id>/summary/<int:summary_id>/notes")
+def set_summary_notes_route(doc_id, summary_id):
+    _get_summary_or_404(doc_id, summary_id)
+    payload = request.get_json(silent=True) or request.form
+    notes, error = _parse_notes(payload)
+    if error:
+        return jsonify({"error": error}), 400
+    db.set_summary_notes(summary_id, notes)
+    return jsonify({"ok": True, "notes": notes})
 
 
 @bp.post("/doc/<int:doc_id>/stop")
