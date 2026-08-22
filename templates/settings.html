@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% block title %}Settings · Pi Document Reader{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+
+<section class="settings-section" id="section-models">
+  <h2>Models</h2>
+  <div class="settings-row">
+    <button class="btn" id="unload-now-btn" type="button">⏏ Unload resident models now</button>
+    <span class="settings-hint">Evicts every model Ollama is currently holding in RAM.
+      <strong>Two models must never be resident together</strong> on this 7.9&nbsp;GB Pi —
+      see <code>docs/memory-and-crashes.md</code> in the repo for the numbers behind that rule.
+    </span>
+  </div>
+  <div class="model-row-head">
+    <span>Model</span>
+    <span>Size</span>
+    <span>Capabilities</span>
+    <span>Resident</span>
+    <span></span>
+  </div>
+  <div class="model-rows" id="model-rows">
+    <p class="jobs-empty" id="models-empty">Loading…</p>
+  </div>
+
+  <form class="pull-form" id="pull-form">
+    <label>Pull a model
+      <input type="text" id="pull-input" name="model" placeholder="e.g. qwen3:0.6b" autocomplete="off">
+    </label>
+    <button class="btn btn-accent" type="submit">⬇ Pull</button>
+  </form>
+  <div class="pull-rows" id="pull-rows"></div>
+</section>
+
+<section class="settings-section" id="section-ollama">
+  <h2>Ollama</h2>
+  <form class="settings-form" id="ollama-form">
+    <label>Host URL
+      <input type="text" id="ollama-url-input" name="ollama_url" value="{{ ollama_url }}">
+    </label>
+    <div class="settings-row">
+      <button class="btn" type="button" id="test-connection-btn">Test connection</button>
+      <span id="test-connection-result" class="settings-hint"></span>
+    </div>
+    <button class="btn btn-accent" type="submit">Save</button>
+    <span class="settings-saved hidden" id="ollama-saved">Saved.</span>
+  </form>
+</section>
+
+<section class="settings-section" id="section-pages">
+  <h2>Pages</h2>
+  <form class="settings-form" id="pages-form">
+    <label>Default render DPI
+      <select name="default_dpi" id="default-dpi-select">
+        {% for dpi in dpi_options %}
+        <option value="{{ dpi }}" {% if dpi == default_dpi %}selected{% endif %}>{{ dpi }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Default OCR model
+      <select name="default_model" id="default-model-select" data-current="{{ default_model }}">
+        <option value="{{ default_model }}">{{ default_model }}</option>
+      </select>
+    </label>
+    <button class="btn btn-accent" type="submit">Save</button>
+    <span class="settings-saved hidden" id="pages-saved">Saved.</span>
+  </form>
+</section>
+
+<section class="settings-section" id="section-language">
+  <h2>Language</h2>
+  <form class="settings-form" id="language-form">
+    <fieldset>
+      <legend>Tesseract recognition languages</legend>
+      {% if not available_langs %}
+      <p class="settings-hint">Tesseract's language list is unavailable — is it installed?</p>
+      {% endif %}
+      <div class="lang-checkboxes" id="lang-checkboxes">
+        {% for code in available_langs %}
+        <label class="lang-check">
+          <input type="checkbox" name="tesseract_langs" value="{{ code }}"
+                 {% if code in selected_langs %}checked{% endif %}>
+          {{ code }}
+        </label>
+        {% endfor %}
+      </div>
+    </fieldset>
+    <label>Default summary output language
+      <select name="default_output_language" id="output-lang-input">
+        <option value="" {% if not default_output_language %}selected{% endif %}>Same as document</option>
+        {% for lang in output_languages %}
+        <option value="{{ lang }}" {% if lang == default_output_language %}selected{% endif %}>{{ lang }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button class="btn btn-accent" type="submit">Save</button>
+    <span class="settings-saved hidden" id="language-saved">Saved.</span>
+  </form>
+</section>
+
+<div id="settings-data" hidden
+     data-models-url="{{ url_for('main.api_settings_models') }}"
+     data-pull-url="{{ url_for('main.api_pull_model') }}"
+     data-unload-url="{{ url_for('main.api_unload_models') }}"
+     data-settings-url="{{ url_for('main.api_settings') }}"
+     data-test-url="{{ url_for('main.api_test_ollama') }}"
+     data-events-url="{{ url_for('main.jobs_events') }}"
+     data-ocr-models-url="{{ url_for('main.api_models') }}"></div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/settings.js') }}"></script>
+{% endblock %}

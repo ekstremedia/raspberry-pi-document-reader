@@ -4,19 +4,12 @@
 <section class="doc-header">
   <div class="doc-header-left">
     <h1 class="doc-title" title="{{ doc.original_name }}">{{ doc.original_name }}</h1>
-    <p class="doc-sub">{{ doc.model }} · {{ doc.dpi }} dpi · uploaded {{ doc.created_at }}{% if ocr_elapsed %} · OCR took {{ ocr_elapsed }}{% endif %}</p>
+    <p class="doc-sub"><span id="doc-sub-model">{{ doc.model }}</span> · <span id="doc-sub-dpi">{{ doc.dpi }}</span> dpi · uploaded {{ doc.created_at }}{% if ocr_elapsed %} · OCR took {{ ocr_elapsed }}{% endif %}</p>
   </div>
   <div class="doc-header-right">
     <span class="badge badge-{{ doc.status }}" id="doc-badge">{{ doc.status }}</span>
-    <a class="btn btn-ghost" href="{{ url_for('main.doc_log', doc_id=doc.id) }}" target="_blank">📜 Logs</a>
     <a class="btn btn-ghost hidden" id="download-btn"
        href="{{ url_for('main.result_md', doc_id=doc.id) }}?download=1">⬇ Markdown</a>
-    <form method="post" action="{{ url_for('main.retry', doc_id=doc.id) }}" class="inline-form retry-form hidden" id="retry-form">
-      <select name="model" id="retry-model" title="Model for retry">
-        <option value="">same model</option>
-      </select>
-      <button class="btn btn-ghost" type="submit">↻ Retry</button>
-    </form>
     <form method="post" action="{{ url_for('main.stop', doc_id=doc.id) }}" class="inline-form"
           onsubmit="return confirm('Stop processing this document?')">
       <button class="btn btn-danger-ghost hidden" id="stop-btn" type="submit">■ Stop</button>
@@ -27,6 +20,12 @@
     </form>
   </div>
 </section>
+
+<div class="paused-banner{{ '' if (queue_paused and (doc.status in ('queued', 'rendering', 'ocr') or has_active_summary)) else ' hidden' }}" id="doc-paused-banner">
+  ⏸ Queue paused — the running job finishes normally, nothing new starts until resumed.
+  <span class="pause-hint"
+        title="A model already generating cannot be paused mid-page — pause only stops the next job from starting.">ⓘ</span>
+</div>
 
 <section class="progress-card" id="progress-card">
   <div class="phase-track" id="phase-track">
@@ -40,51 +39,163 @@
   <div class="error-box hidden" id="error-box"></div>
 </section>
 
-<section class="live-grid">
-  <div class="panel">
-    <h3>Pages</h3>
-    <div class="thumb-grid" id="thumb-grid"></div>
+<noscript>
+  <div class="error-box">This page needs JavaScript for live progress, streaming text, and the
+    tabs below — full no-JS support is out of scope.</div>
+</noscript>
+
+<nav class="tab-bar" id="tab-bar" role="tablist">
+  <a class="tab-btn" href="#details" data-tab="details" role="tab" aria-controls="panel-details" aria-selected="false">Details</a>
+  <a class="tab-btn" href="#previews" data-tab="previews" role="tab" aria-controls="panel-previews" aria-selected="false">Previews</a>
+  <a class="tab-btn" href="#text" data-tab="text" role="tab" aria-controls="panel-text" aria-selected="false">Text</a>
+  <a class="tab-btn" href="#ai" data-tab="ai" role="tab" aria-controls="panel-ai" aria-selected="false">
+    AI <span class="tab-activity-dot hidden" id="ai-activity-dot" title="Something is running"></span>
+  </a>
+</nav>
+
+<!-- ================================================================ -->
+<!-- Details tab                                                       -->
+<!-- ================================================================ -->
+<section class="tab-panel" id="panel-details" data-tab="details" role="tabpanel">
+  <div class="details-grid">
+    <a class="details-thumb" id="details-thumb-link" href="#" title="Open page 1">
+      <img id="details-thumb-img" alt="Page 1 thumbnail">
+    </a>
+    <dl class="stat-list">
+      <div><dt>Page count</dt><dd id="stat-page-count">{{ doc.page_count or '–' }}</dd></div>
+      <div><dt>Current DPI</dt><dd id="stat-dpi">{{ doc.dpi }}</dd></div>
+      <div><dt>Uploaded</dt><dd>{{ doc.created_at }}</dd></div>
+      <div><dt>Started</dt><dd>{{ doc.started_at or '–' }}</dd></div>
+      <div><dt>Finished</dt><dd>{{ doc.finished_at or '–' }}</dd></div>
+      <div><dt>Render time</dt><dd id="stat-render-time">{% if stats.render_ms %}{{ (stats.render_ms / 1000) | round(1) }} s{% if stats.render_s_per_page_human %} ({{ stats.render_s_per_page_human }}){% endif %}{% else %}–{% endif %}</dd></div>
+      <div><dt>OCR time</dt><dd id="stat-ocr-time">{% if stats.ocr_ms %}{{ (stats.ocr_ms / 1000) | round(1) }} s{% if stats.ocr_s_per_page_human %} ({{ stats.ocr_s_per_page_human }}){% endif %}{% else %}–{% endif %}</dd></div>
+      <div><dt>On disk — original</dt><dd>{{ stats.original_human }}</dd></div>
+      <div><dt>On disk — pages</dt><dd id="stat-pages-size">{{ stats.pages_human }}</dd></div>
+      <div><dt>On disk — thumbs</dt><dd id="stat-thumbs-size">{{ stats.thumbs_human }}</dd></div>
+      <div><dt>Runs</dt><dd id="stat-runs-count">{{ stats.runs_count }}</dd></div>
+      <div><dt>Summaries</dt><dd id="stat-summaries-count">{{ stats.summaries_count }}</dd></div>
+      <div><dt>Active model</dt><dd id="stat-active-model">{{ doc.model }}</dd></div>
+    </dl>
   </div>
-  <div class="panel">
-    <h3 id="stream-title">Live text</h3>
-    <div class="stream-pane" id="stream-pane"><span class="stream-hint" id="stream-hint">Recognized text will stream here, word by word, once OCR starts.</span><span class="caret" id="caret"></span></div>
-    <h3>Activity</h3>
+  <div class="details-activity">
+    <h3>Activity
+      <a class="btn btn-ghost btn-small" href="{{ url_for('main.doc_log', doc_id=doc.id) }}" target="_blank">📜 Logs</a>
+    </h3>
     <div class="log-pane" id="log-pane"></div>
   </div>
 </section>
 
-<section class="panel summary-panel" id="summary-panel">
-  <div class="summary-head">
-    <h3>AI summary
-      <span class="summary-note">reads the first {{ profile_pages }} page{{ 's' if profile_pages != 1 }} that contain text</span>
-    </h3>
-    <div class="summary-controls">
-      <select id="summary-model" title="Local model">
-        <option value="">loading models…</option>
-      </select>
-      <select id="summary-preset" title="What to produce">
-        {% for pid, preset in presets.items() %}
-        <option value="{{ pid }}" {% if pid == default_preset %}selected{% endif %}>{{ preset.label }}</option>
-        {% endfor %}
-      </select>
-      <input type="text" id="summary-instruction" maxlength="300"
-             placeholder="Optional: ask something specific…">
-      <button class="btn btn-accent" type="button" id="summarize-btn">✨ Summarize</button>
-    </div>
-  </div>
-  <div class="error-box hidden" id="summary-error"></div>
-  <div class="summary-tabs hidden" id="summary-tabs"></div>
-  <div class="summary-body" id="summary-body">
-    <p class="summary-empty" id="summary-empty">
-      No summaries yet — pick a model and click Summarize. Run several models
-      to compare them side by side.
-    </p>
+<!-- ================================================================ -->
+<!-- Previews tab                                                      -->
+<!-- ================================================================ -->
+<section class="tab-panel" id="panel-previews" data-tab="previews" role="tabpanel">
+  <div class="panel">
+    <h3>Pages</h3>
+    <div class="thumb-grid" id="thumb-grid"></div>
   </div>
 </section>
 
-<section class="panel results-panel hidden" id="results-panel">
-  <h3>Extracted text</h3>
-  <div id="page-texts"></div>
+<!-- ================================================================ -->
+<!-- Text tab                                                          -->
+<!-- ================================================================ -->
+<section class="tab-panel" id="panel-text" data-tab="text" role="tabpanel">
+  <div class="panel results-panel" id="results-panel">
+    <div class="text-tab-head">
+      <h3>Extracted text</h3>
+      <div class="text-tab-actions">
+        <span class="badge hidden" id="text-run-indicator"></span>
+        <button class="btn btn-accent hidden" type="button" id="text-make-active-btn">Make this run active</button>
+        <a class="btn btn-ghost hidden" id="text-download-btn"
+           href="{{ url_for('main.result_md', doc_id=doc.id) }}?download=1">⬇ Markdown</a>
+      </div>
+    </div>
+    <p class="empty-hint" id="text-empty-hint">No extracted text yet.</p>
+    <div id="page-texts"></div>
+  </div>
+</section>
+
+<!-- ================================================================ -->
+<!-- AI tab                                                            -->
+<!-- ================================================================ -->
+<section class="tab-panel" id="panel-ai" data-tab="ai" role="tabpanel">
+  <div class="panel ai-launchers">
+    <div class="launcher" id="launcher-ocr">
+      <h3>New OCR run</h3>
+      <div class="launcher-controls">
+        <select id="new-run-model" title="Model">
+          <option value="">same model</option>
+        </select>
+        <select id="new-run-dpi" title="DPI">
+          {% for d in dpi_options %}
+          <option value="{{ d }}" {% if d == doc.dpi %}selected{% endif %}>{{ d }} dpi</option>
+          {% endfor %}
+        </select>
+        <input type="text" id="new-run-langs" placeholder="Tesseract langs (e.g. nor+eng)" class="hidden">
+        <button class="btn btn-accent" type="button" id="new-run-btn">▶ Start OCR run</button>
+      </div>
+      <div class="error-box hidden" id="new-run-error"></div>
+    </div>
+    <div class="launcher" id="launcher-summary">
+      <h3>New summary
+        <span class="summary-note">reads the first {{ profile_pages }} page{{ 's' if profile_pages != 1 }} that contain text</span>
+      </h3>
+      <div class="launcher-controls">
+        <select id="summary-model" title="Local model">
+          <option value="">loading models…</option>
+        </select>
+        <select id="summary-preset" title="What to produce">
+          {% for pid, preset in presets.items() %}
+          <option value="{{ pid }}" {% if pid == default_preset %}selected{% endif %}>{{ preset.label }}</option>
+          {% endfor %}
+        </select>
+        <select id="summary-language" title="Output language">
+          <option value="" {% if not default_output_language %}selected{% endif %}>Same as document</option>
+          {% for lang in output_languages %}
+          <option value="{{ lang }}" {% if lang == default_output_language %}selected{% endif %}>{{ lang }}</option>
+          {% endfor %}
+        </select>
+        <input type="text" id="summary-instruction" maxlength="300"
+               placeholder="Optional: ask something specific…">
+        <button class="btn btn-accent" type="button" id="summarize-btn">✨ Summarize</button>
+      </div>
+      <div class="error-box hidden" id="summary-error"></div>
+    </div>
+  </div>
+
+  <div class="panel ai-runlist">
+    <div class="runlist-head">
+      <h3>Runs &amp; summaries
+        <span class="summary-note">select two rows of the same kind (either OCR runs or summaries) to compare</span>
+      </h3>
+      <button class="btn btn-ghost" type="button" id="compare-btn" disabled>⇄ Compare selected</button>
+    </div>
+    <div class="runlist-cols">
+      <span></span><span>Kind</span><span>Model</span><span>Engine/Lang</span>
+      <span>Status</span><span>Duration</span><span>Tokens</span><span>tok/s</span>
+      <span>Rating</span><span>Notes</span><span></span>
+    </div>
+    <div id="run-list-rows"></div>
+  </div>
+
+  <div class="panel ai-compare hidden" id="ai-compare">
+    <div class="compare-head">
+      <h3>Compare</h3>
+      <button class="btn btn-ghost" type="button" id="compare-close-btn">✕ Close</button>
+    </div>
+    <div class="compare-metrics" id="compare-metrics"></div>
+    <div class="compare-columns" id="compare-columns"></div>
+  </div>
+
+  <div class="panel ai-live" id="ai-live">
+    <h3 id="stream-title">Live view</h3>
+    <div class="stream-pane" id="stream-pane"><span class="stream-hint" id="stream-hint">Recognized text will stream here, word by word, once a job starts.</span><span class="caret" id="caret"></span></div>
+    <div class="summary-tabs hidden" id="summary-tabs"></div>
+    <div class="summary-body" id="summary-body">
+      <p class="summary-empty" id="summary-empty">
+        No summaries yet — pick a model in the launcher above and click Summarize.
+      </p>
+    </div>
+  </div>
 </section>
 
 <div class="viewer hidden" id="viewer" aria-modal="true" role="dialog">
@@ -113,11 +224,14 @@
      data-status="{{ doc.status }}"
      data-error="{{ doc.error or '' }}"
      data-page-count="{{ doc.page_count or 0 }}"
+     data-active-run-id="{{ doc.active_run_id or '' }}"
      data-queue-ahead="{{ queue_ahead or 0 }}"
+     data-queue-paused="{{ '1' if queue_paused else '' }}"
      data-models-url="{{ url_for('main.api_models') }}"
      data-text-models-url="{{ url_for('main.api_models') }}?kind=text"
      data-summaries-url="{{ url_for('main.summaries', doc_id=doc.id) }}"
      data-summarize-url="{{ url_for('main.summarize', doc_id=doc.id) }}"
+     data-new-run-url="{{ url_for('main.new_run', doc_id=doc.id) }}"
      data-events-url="{{ url_for('main.events', doc_id=doc.id) }}"
      data-doc-url="{{ url_for('main.document', doc_id=doc.id) }}"></div>
 {% endblock %}

@@ -17,6 +17,16 @@
     <span class="brand-icon">📄</span>
     <span class="brand-name">Pi Document Reader</span>
   </a>
+  <nav class="topnav">
+    <a class="topnav-link{{ ' active' if request.endpoint == 'main.index' }}"
+       href="{{ url_for('main.index') }}">Documents</a>
+    <a class="topnav-link{{ ' active' if request.endpoint == 'main.jobs_page' }}"
+       href="{{ url_for('main.jobs_page') }}">Jobs</a>
+    <a class="topnav-link{{ ' active' if request.endpoint == 'main.settings_page' }}"
+       href="{{ url_for('main.settings_page') }}">Settings</a>
+    <a class="topnav-link{{ ' active' if request.endpoint == 'main.about_page' }}"
+       href="{{ url_for('main.about_page') }}">About</a>
+  </nav>
   <span class="brand-sub">local OCR · Raspberry Pi 5</span>
 </header>
 <main class="container">

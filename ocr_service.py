@@ -8,6 +8,7 @@ document storage directory (never a temp dir) so previews survive.
 
 from __future__ import annotations
 
+import json
 import queue
 import subprocess
 import threading
@@ -20,6 +21,7 @@ import pymupdf
 from PIL import Image
 
 import config
+import db
 
 EventCallback = Callable[[str, dict], None]
 
@@ -89,6 +91,37 @@ def unload_other_models(client: ollama.Client, keep: str,
                 emit("log", {"msg": f"Could not unload {name}: {exc}"})
 
 
+def unload_all(client: ollama.Client) -> list[str]:
+    """Evict every currently resident model — the Settings page's manual
+    "Unload now" button. Unlike ``unload_other_models`` there is nothing
+    to keep loaded: this is an explicit user action, not a per-job safety
+    net, so a failure to even list residents is raised rather than
+    swallowed (the caller reports it to the page).
+
+    Note (finding 16): ``ps()`` and the per-model ``generate(...,
+    keep_alive=0)`` calls below are not one atomic operation — a job
+    could in theory start and load a model into the exact window between
+    the two, and this function would then have no way of knowing it
+    needs unloading too. Acceptable and left as-is: this is a manual,
+    human-triggered action on a single-worker box, not a safety net, and
+    the window is a request or two wide at most.
+    """
+    try:
+        loaded = [(getattr(m, "model", None) or "") for m in client.ps().models]
+    except Exception as exc:
+        raise OCRServiceError(f"Could not list resident models: {exc}") from exc
+    unloaded = []
+    for name in loaded:
+        if not name:
+            continue
+        try:
+            client.generate(model=name, prompt="", keep_alive=0)
+            unloaded.append(name)
+        except Exception:
+            pass
+    return unloaded
+
+
 def tesseract_available() -> bool:
     try:
         # A non-zero exit means the binary is there but broken (a missing
@@ -100,6 +133,27 @@ def tesseract_available() -> bool:
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def tesseract_list_langs() -> list[str]:
+    """Installed Tesseract recognition languages (``tesseract
+    --list-langs``) — backs the Settings page's language checkboxes.
+    Its first line is a banner ("List of available languages..."), not a
+    language code; ``[]`` on any failure rather than raising, so a
+    missing/broken Tesseract just yields an empty checkbox list instead
+    of breaking the Settings page.
+    """
+    try:
+        result = subprocess.run(
+            ["tesseract", "--list-langs"], capture_output=True,
+            text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0:
+        return []
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    return sorted(line for line in lines[1:] if line)
 
 
 def make_thumbnail(image_path: Path, thumb_path: Path,
@@ -124,6 +178,50 @@ def prepare_image(src_path: Path, pages_dir: Path, thumbs_dir: Path,
     return [page_path]
 
 
+def _render_marker(pages_dir: Path) -> Path:
+    return pages_dir / "render.json"
+
+
+def cached_render(pages_dir: Path, thumbs_dir: Path, dpi: int) -> int | None:
+    """Page count if ``pages_dir``/``thumbs_dir`` already hold a complete
+    render at this dpi — lets a same-dpi run skip re-rendering PDF pages
+    entirely.
+
+    Returns ``None`` on a missing/corrupt marker, a dpi mismatch, or any
+    expected page or thumbnail file no longer being present (a missing
+    thumbnail would otherwise leave a permanently blank grid cell, since
+    document.js only ever sets a thumbnail's ``img.src`` once, from the
+    'page_rendered' event); the caller falls back to a normal render,
+    which overwrites the marker via ``record_render``.
+    """
+    try:
+        info = json.loads(_render_marker(pages_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if info.get("dpi") != dpi:
+        return None
+    count = info.get("page_count")
+    if not isinstance(count, int) or count <= 0:
+        return None
+    for n in range(1, count + 1):
+        name = f"page_{n:04d}.png"
+        if not (pages_dir / name).exists() or not (thumbs_dir / name).exists():
+            return None
+    return count
+
+
+def record_render(pages_dir: Path, dpi: int, page_count: int) -> None:
+    """Mark ``pages_dir`` as holding a complete render at ``dpi`` — a run
+    at a different dpi will not match and re-renders, overwriting this."""
+    try:
+        _render_marker(pages_dir).write_text(
+            json.dumps({"dpi": dpi, "page_count": page_count}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass  # best-effort cache marker; a missing one just skips reuse
+
+
 def render_pdf(pdf_path: Path, dpi: int, pages_dir: Path, thumbs_dir: Path,
                emit: EventCallback, cancelled=None) -> list[Path]:
     """Render every PDF page to PNG + thumbnail in the storage dirs."""
@@ -131,6 +229,12 @@ def render_pdf(pdf_path: Path, dpi: int, pages_dir: Path, thumbs_dir: Path,
         document = pymupdf.open(pdf_path)
     except Exception as exc:
         raise OCRServiceError(f"Could not open PDF: {exc}") from exc
+    # Invalidate the cache marker before touching page 1: a render
+    # cancelled or failed partway at a *different* dpi would otherwise
+    # leave the old marker valid while some page files on disk are
+    # already the new dpi — the next same-old-dpi run would get a
+    # mixed-dpi "hit". Missing marker is a normal, silent no-op.
+    _render_marker(pages_dir).unlink(missing_ok=True)
     with document:
         if document.needs_pass:
             raise OCRServiceError(
@@ -161,6 +265,7 @@ def render_pdf(pdf_path: Path, dpi: int, pages_dir: Path, thumbs_dir: Path,
                 ) from exc
             emit("page_rendered", {"page": page_no, "total": page_count})
             image_paths.append(image_path)
+    record_render(pages_dir, dpi, page_count)
     return image_paths
 
 
@@ -185,26 +290,111 @@ def model_capabilities(client: ollama.Client, model: str) -> list[str]:
     """Ollama's capability tags for a model ("vision", "thinking", ...).
 
     Cached: ``show()`` is a round-trip per model and the answer only
-    changes when a model is re-pulled.
+    changes when a model is re-pulled. Only a *successful* lookup is
+    cached (finding 12) — a transient ``show()`` failure (Ollama briefly
+    unreachable, say) would otherwise wedge every caller behind an empty
+    ``[]`` for the rest of the process; returning it uncached instead
+    lets the very next call retry.
     """
-    if model not in _capabilities_cache:
-        try:
-            info = client.show(model)
-            caps = list(getattr(info, "capabilities", None) or [])
-        except Exception:
-            caps = []
-        _capabilities_cache[model] = caps
-    return _capabilities_cache[model]
+    if model in _capabilities_cache:
+        return _capabilities_cache[model]
+    try:
+        info = client.show(model)
+        caps = list(getattr(info, "capabilities", None) or [])
+    except Exception:
+        return []
+    _capabilities_cache[model] = caps
+    return caps
 
 
 def model_supports_thinking(client: ollama.Client, model: str) -> bool:
     return "thinking" in model_capabilities(client, model)
 
 
+def invalidate_capabilities(model: str) -> None:
+    """Drop one model's cached capabilities — call after a successful
+    Settings pull or delete (Phase 5). The cache otherwise never expires,
+    so a freshly (re-)pulled model would keep showing whatever
+    capabilities (or lack of them) an earlier tag under the same name
+    had.
+    """
+    _capabilities_cache.pop(model, None)
+
+
+def invalidate_all_capabilities() -> None:
+    """Drop every cached capability — call when the ``ollama_url``
+    setting changes (finding 12): every cached entry may describe a
+    model on the *old* host, which the new host might not even have, or
+    might have under different capabilities.
+    """
+    _capabilities_cache.clear()
+
+
+def list_models_detailed(url: str) -> list[dict]:
+    """Installed models with on-disk size, capabilities, and residency —
+    backs the Settings page's Models section. A single ``ps()`` call
+    answers "which of these is resident" for every row at once, cheaper
+    than asking per model.
+    """
+    try:
+        client = ollama.Client(host=url, timeout=config.MODEL_LIST_TIMEOUT)
+        listing = client.list().models
+    except Exception as exc:
+        raise OCRServiceError(f"Could not fetch models from {url}: {exc}") from exc
+    resident: dict[str, str | None] = {}
+    try:
+        for m in client.ps().models:
+            name = getattr(m, "model", None)
+            if name:
+                expires = getattr(m, "expires_at", None)
+                # ISO 8601, not str(datetime)'s space-separated repr —
+                # settings.js needs something `new Date()` can parse
+                # reliably to compute a "unloads in ~N min" label
+                # (finding 15).
+                resident[name] = expires.isoformat() if expires else None
+    except Exception:
+        resident = {}
+    models = []
+    for item in listing:
+        name = (getattr(item, "model", None) or "").strip()
+        if not name:
+            continue
+        caps = model_capabilities(client, name)
+        size = getattr(item, "size", None) or 0
+        models.append({
+            "id": name,
+            "size_bytes": int(size),
+            "vision": "vision" in caps,
+            "thinking": "thinking" in caps,
+            "resident": name in resident,
+            "expires_at": resident.get(name),
+        })
+    models.sort(key=lambda m: m["id"].lower())
+    return models
+
+
+def _stats_from(chunk) -> dict:
+    """Extract Ollama's final-chunk metrics — mirrors
+    ``summarizer._stats_from`` field-for-field so OCR and summary runs
+    report the same numbers the same way."""
+    def ms(value):
+        return round(value / 1_000_000) if value else None
+
+    return {
+        "prompt_tokens": getattr(chunk, "prompt_eval_count", None),
+        "eval_tokens": getattr(chunk, "eval_count", None),
+        "total_ms": ms(getattr(chunk, "total_duration", None)),
+        "load_ms": ms(getattr(chunk, "load_duration", None)),
+        "prompt_ms": ms(getattr(chunk, "prompt_eval_duration", None)),
+        "eval_ms": ms(getattr(chunk, "eval_duration", None)),
+    }
+
+
 def _ocr_page_ollama(client: ollama.Client, model: str, image_path: Path,
                      page_no: int, emit: EventCallback,
-                     cancelled=None) -> str:
+                     cancelled=None) -> tuple[str, dict]:
     chunks: list[str] = []
+    stats: dict = {}
     stream = client.chat(
         model=model,
         messages=_messages_for(model, image_path),
@@ -224,7 +414,9 @@ def _ocr_page_ollama(client: ollama.Client, model: str, image_path: Path,
         if delta:
             chunks.append(delta)
             emit("stream_chunk", {"page": page_no, "text": delta})
-    return "".join(chunks).strip()
+        if getattr(chunk, "done", False):
+            stats = _stats_from(chunk)
+    return "".join(chunks).strip(), stats
 
 
 def call_interruptible(func: Callable[[], object], cancelled,
@@ -289,7 +481,7 @@ def wait_for_abandoned(timeout: float = 90.0,
 
 
 def _ocr_page_interruptible(client, model, image_path, page_no, emit,
-                            cancelled) -> str:
+                            cancelled) -> tuple[str, dict]:
     return call_interruptible(
         lambda: _ocr_page_ollama(
             client, model, image_path, page_no, emit, cancelled),
@@ -297,9 +489,9 @@ def _ocr_page_interruptible(client, model, image_path, page_no, emit,
     )
 
 
-def _ocr_page_tesseract(image_path: Path) -> str:
+def _ocr_page_tesseract(image_path: Path, langs: str) -> str:
     result = subprocess.run(
-        ["tesseract", str(image_path), "-", "-l", config.TESSERACT_LANGS],
+        ["tesseract", str(image_path), "-", "-l", langs],
         capture_output=True, text=True, timeout=120,
     )
     if result.returncode != 0:
@@ -311,12 +503,25 @@ def _ocr_page_tesseract(image_path: Path) -> str:
 
 def recognize_images(model: str, image_paths: list[Path],
                      emit: EventCallback,
-                     page_done: Callable[[int, str, str], None],
-                     cancelled=None, register_client=None) -> list[str]:
+                     page_done: Callable[[int, str, str, dict, int | None], None],
+                     cancelled=None, register_client=None,
+                     langs: str | None = None) -> list[str]:
     """OCR each page image in order; empty pages are recorded, not fatal.
 
-    ``page_done(page_no, status, text)`` persists each page as it finishes
-    so a crash mid-document loses at most the in-flight page.
+    ``page_done(page_no, status, text, stats, ms)`` persists each page as
+    it finishes so a crash mid-document loses at most the in-flight page.
+    ``stats`` is Ollama's final-chunk metrics (``{}`` for Tesseract, or
+    for an Ollama page whose stream never delivered a ``done=True``
+    chunk at all — some model runners omit it on a natural stop rather
+    than a ``num_predict``-forced "length" stop, e.g. glm-ocr:q8_0 on
+    Ollama 0.32.11; qwen3 et al. do send it). ``ms`` is Tesseract's own
+    wall-clock duration for that page, or Ollama's self-reported
+    ``total_ms`` when present — the model's own accounting is trusted
+    over wall clock once it is available, since it excludes this
+    process's queueing/interruptible-thread overhead — falling back to
+    this process's own wall clock when the server reported no stats at
+    all, so ``ms`` is never ``None`` just because the model stayed
+    silent about it (tokens still are, in that case).
     """
     total = len(image_paths)
     use_tesseract = model == config.TESSERACT_MODEL_ID
@@ -324,7 +529,7 @@ def recognize_images(model: str, image_paths: list[Path],
     if not use_tesseract:
         try:
             client = ollama.Client(
-                host=config.OLLAMA_URL,
+                host=db.effective_ollama_url(),
                 timeout=config.OCR_STREAM_IDLE_TIMEOUT,
             )
         except Exception as exc:
@@ -346,12 +551,27 @@ def recognize_images(model: str, image_paths: list[Path],
         emit("progress", {"phase": "ocr", "current": page_no, "total": total})
         engine = "Tesseract" if use_tesseract else f"Ollama ({model})"
         emit("log", {"msg": f"Recognizing page {page_no}/{total} with {engine}..."})
+        stats: dict = {}
+        ms: int | None = None
         try:
             if use_tesseract:
-                text = _ocr_page_tesseract(image_path)
+                t0 = time.monotonic()
+                text = _ocr_page_tesseract(image_path, langs or config.TESSERACT_LANGS)
+                ms = round((time.monotonic() - t0) * 1000)
             else:
-                text = _ocr_page_interruptible(
+                t0 = time.monotonic()
+                text, stats = _ocr_page_interruptible(
                     client, model, image_path, page_no, emit, cancelled)
+                # Ollama's own total_ms is trusted over wall clock when
+                # present, but not every model runner sends a final
+                # metrics chunk on a natural stop (observed 2026-08-22:
+                # glm-ocr:q8_0 on Ollama 0.32.11 streams 307 chunks, all
+                # done=False, when num_predict never forces a "length"
+                # stop) — fall back to wall clock so ms is never None
+                # just because the server stayed silent about it. Tokens
+                # stay NULL in that case; the UI only renders non-null
+                # per-page stats fields (F3).
+                ms = stats.get("total_ms") or round((time.monotonic() - t0) * 1000)
         except OCRServiceError:
             raise
         except Exception as exc:
@@ -365,9 +585,15 @@ def recognize_images(model: str, image_paths: list[Path],
         if not text:
             emit("log", {"msg": f"Page {page_no}/{total} returned no text "
                                 "(blank page?), continuing."})
-        page_done(page_no, status, text)
+        page_done(page_no, status, text, stats, ms)
+        # F3: carry the same per-page stats persisted by page_done() on
+        # the live event too, so the Text tab shows them immediately
+        # instead of only after a reload re-fetches from run_pages.
         emit("page_done", {"page": page_no, "total": total,
-                           "status": status, "text": text})
+                           "status": status, "text": text,
+                           "prompt_tokens": (stats or {}).get("prompt_tokens"),
+                           "eval_tokens": (stats or {}).get("eval_tokens"),
+                           "ms": ms})
         results.append(text)
     return results
 

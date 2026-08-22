@@ -29,6 +29,11 @@ THUMBNAIL_MAX_SIDE = 300
 
 # Seconds. Model listing should fail fast.
 MODEL_LIST_TIMEOUT = 10
+# Seconds. A model pull can go tens of minutes without emitting a chunk
+# during its sha256-verify/manifest phases on a multi-GB model — MODEL_
+# LIST_TIMEOUT (10s) is far too tight for that and would abort a pull
+# right near the end. Generous on purpose.
+MODEL_PULL_IDLE_TIMEOUT = 300
 # Seconds of silence between stream chunks before a page request is
 # considered stuck. On this CPU the GLM-OCR vision prefill alone can take
 # several minutes before the first token arrives, so this must be generous.
@@ -76,13 +81,23 @@ SUMMARY_STREAM_IDLE_TIMEOUT = 300
 # OCR-only models (matched by prefix) never appear in the summary dropdown.
 SUMMARY_EXCLUDE_MODELS = ("glm-ocr",)
 
+# Kept as its own constant so build_messages can swap it for a
+# target-language clause rather than doing a fragile str.replace on
+# prose embedded in SUMMARY_SYSTEM_PROMPT.
+SUMMARY_LANGUAGE_CLAUSE = "Write in the same language as the document."
+
 SUMMARY_SYSTEM_PROMPT = (
     "You are a document analyst. You are given text extracted from the "
     "first pages of a scanned document by OCR, so it may contain small "
     "recognition errors. Answer only from that text — never invent facts. "
-    "Write in the same language as the document. Be concise and use "
+    f"{SUMMARY_LANGUAGE_CLAUSE} Be concise and use "
     "Markdown. Do not add greetings or remarks about your task."
 )
+
+# Curated output-language choices for the summary launcher. Display names
+# double as prompt tokens, so adding a language is one line here. "Same as
+# document" is not in this list — it is represented by output_language=None.
+SUMMARY_OUTPUT_LANGUAGES = ["Norwegian", "English"]
 
 # Ordered: the first entry is the default preset in the UI.
 SUMMARY_PRESETS = {
@@ -118,5 +133,18 @@ SUMMARY_PRESETS = {
             "'Field' and 'Value' columns."
         ),
     },
+    "translate": {
+        "label": "Translate",
+        "prompt": (
+            "Translate the source pages faithfully into the target "
+            "language. Preserve the document's structure — headings, "
+            "lists, tables, paragraph breaks — exactly as it appears in "
+            "the source. Do not summarize, shorten, or omit anything; "
+            "translate the full text."
+        ),
+    },
 }
 DEFAULT_SUMMARY_PRESET = "profile"
+
+# Requires a non-"same as document" output_language — see routes.summarize.
+TRANSLATE_PRESET = "translate"

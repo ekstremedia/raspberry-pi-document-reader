@@ -2,6 +2,7 @@
 storage/
 documents.db
 documents.db-*
+documents.db.bak-v0
 
 # Python
 .venv/
