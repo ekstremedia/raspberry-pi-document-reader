@@ -525,12 +525,69 @@ def get_page(doc_id: int, page_no: int) -> sqlite3.Row | None:
     ).fetchone()
 
 
+def list_active_document_ids() -> list[int]:
+    """Documents with anything queued/running right now — the document's
+    own OCR status, or a summary running against it — used to push a live
+    "queue paused"/"queue resumed" notice to every document page that
+    could plausibly care (``worker.pause_queue()``/``resume_queue()``),
+    without a full page reconnect. A document whose OCR already finished
+    but has a summary queued/running would otherwise get no notice at
+    all: summaries never touch ``documents.status`` (finding 9).
+    """
+    return [row["id"] for row in get_conn().execute(
+        "SELECT id FROM documents WHERE status IN ('queued','rendering','ocr')"
+        " UNION"
+        " SELECT doc_id FROM summaries WHERE status IN ('queued','running')"
+    ).fetchall()]
+
+
 def queue_ahead(doc_id: int) -> int:
-    """How many active documents are ahead of this one in the FIFO queue."""
-    row = get_conn().execute(
-        "SELECT COUNT(*) AS n FROM documents"
-        " WHERE status IN ('queued','rendering','ocr') AND id < ?",
-        (doc_id,),
+    """How many jobs — OCR runs *and* summaries, queued or already
+    in-flight — are ahead of this document's own queued run.
+
+    Only meaningful while the document itself is 'queued' (callers already
+    gate on that): resolves the document's active run (its queued job)
+    and counts:
+
+    - the one job currently in flight (``ocr_runs`` in 'rendering'/'ocr',
+      or a 'running' summary) if there is one — with a single worker
+      there is never more than one, and it always started before
+      anything still 'queued', so it is unconditionally ahead;
+    - every other still-'queued' job, of either kind, that sorts before
+      this run in FIFO order.
+
+    FIFO order across the two independent id sequences is approximated by
+    ``(created_at, kind, id)`` — ``created_at`` is only second-resolution
+    (schema is not changing for this), so two jobs queued in the same
+    second are ordered by kind (``'ocr'`` sorts before ``'summary'``)
+    then id; this is the same tuple ``list_jobs()`` sorts queued jobs by,
+    so the two never disagree about "how many are ahead" (finding 4).
+    Earlier versions of this counted queued *documents* by id, blind to
+    summaries and to the job actually running (findings 2, 4).
+    """
+    conn = get_conn()
+    doc = conn.execute(
+        "SELECT active_run_id FROM documents WHERE id = ?", (doc_id,)
+    ).fetchone()
+    if doc is None or doc["active_run_id"] is None:
+        return 0
+    run = conn.execute(
+        "SELECT id, created_at FROM ocr_runs WHERE id = ? AND status = 'queued'",
+        (doc["active_run_id"],),
+    ).fetchone()
+    if run is None:
+        return 0
+    run_id, created_at = run["id"], run["created_at"]
+    row = conn.execute(
+        "SELECT"
+        " (SELECT COUNT(*) FROM ocr_runs WHERE status IN ('rendering','ocr')) +"
+        " (SELECT COUNT(*) FROM summaries WHERE status = 'running') +"
+        " (SELECT COUNT(*) FROM ocr_runs"
+        "   WHERE status = 'queued'"
+        "   AND (created_at < ? OR (created_at = ? AND id < ?))) +"
+        " (SELECT COUNT(*) FROM summaries"
+        "   WHERE status = 'queued' AND created_at < ?) AS n",
+        (created_at, created_at, run_id, created_at),
     ).fetchone()
     return row["n"]
 
@@ -813,11 +870,25 @@ def reactivate_best_run(doc_id: int) -> None:
         )
 
 
-def delete_ocr_run(run_id: int) -> None:
-    """Delete a run; if it was the document's active run, reassign.
+def delete_ocr_run(run_id: int) -> dict:
+    """Delete a run; if it was the document's active run, reassign *and*
+    reconcile the document row to match.
 
-    The newest remaining 'done' run becomes active, else NULL — a
-    document with no completed run has nothing to show.
+    This reconciliation is a deviation from the Phase 3 plan (which did
+    not specify it) added in review: deleting the active run used to
+    leave ``documents.status``/``model``/``dpi`` and ``result.md`` on disk
+    describing a run that no longer exists. Now: the newest remaining
+    'done' run is promoted with the document mirroring its status ('done'),
+    error (cleared), model and dpi; if none remains, the document is set
+    to an honest 'error' state rather than silently pointing at nothing.
+
+    Returns a dict describing what happened so a caller with filesystem
+    access (``worker.reconcile_deleted_run``) can rewrite/remove
+    ``result.md`` to match: ``{"reconciled": False}`` if the deleted run
+    was not the active one (nothing on the document changed), else
+    ``{"reconciled": True, "doc_id": ..., "promoted_run_id": <id or
+    None>}`` — the promoted run's pages should become the new
+    ``result.md``, or ``result.md`` should be removed if ``None``.
     """
     conn = get_conn()
     with conn:
@@ -825,7 +896,7 @@ def delete_ocr_run(run_id: int) -> None:
             "SELECT doc_id FROM ocr_runs WHERE id = ?", (run_id,)
         ).fetchone()
         if row is None:
-            return
+            return {"reconciled": False}
         doc_id = row["doc_id"]
         doc = conn.execute(
             "SELECT active_run_id FROM documents WHERE id = ?", (doc_id,)
@@ -835,16 +906,40 @@ def delete_ocr_run(run_id: int) -> None:
         # documents.active_run_id when it pointed at this run.
         conn.execute("DELETE FROM ocr_runs WHERE id = ?", (run_id,))
         if not was_active:
-            return
+            return {"reconciled": False}
         replacement = conn.execute(
-            "SELECT id FROM ocr_runs WHERE doc_id = ? AND status = 'done'"
-            " ORDER BY id DESC LIMIT 1",
+            "SELECT id, model, dpi FROM ocr_runs WHERE doc_id = ?"
+            " AND status = 'done' ORDER BY id DESC LIMIT 1",
             (doc_id,),
         ).fetchone()
+        if replacement is not None:
+            conn.execute(
+                "UPDATE documents SET active_run_id = ?, status = 'done',"
+                " error = NULL, model = ?, dpi = COALESCE(?, dpi)"
+                " WHERE id = ?",
+                (replacement["id"], replacement["model"], replacement["dpi"],
+                 doc_id),
+            )
+            return {"reconciled": True, "doc_id": doc_id,
+                    "promoted_run_id": replacement["id"]}
         conn.execute(
-            "UPDATE documents SET active_run_id = ? WHERE id = ?",
-            (replacement["id"] if replacement else None, doc_id),
+            "UPDATE documents SET active_run_id = NULL, status = 'error',"
+            " error = 'No OCR runs remain — start a new run.' WHERE id = ?",
+            (doc_id,),
         )
+        return {"reconciled": True, "doc_id": doc_id, "promoted_run_id": None}
+
+
+def get_run_page_texts(run_id: int) -> list[str]:
+    """Ordered page texts for a run — used to rebuild ``result.md`` when
+    ``delete_ocr_run`` promotes an older run back to active (a page with
+    no text, e.g. still pending, contributes an empty string rather than
+    ``None``, matching how the worker joins ``page_texts`` originally)."""
+    rows = get_conn().execute(
+        "SELECT text FROM run_pages WHERE run_id = ? ORDER BY page_no",
+        (run_id,),
+    ).fetchall()
+    return [row["text"] or "" for row in rows]
 
 
 def set_run_rating(run_id: int, rating: int | None) -> None:
@@ -1140,3 +1235,79 @@ def set_summary_notes(summary_id: int, notes: str | None) -> None:
             "UPDATE summaries SET notes = ? WHERE id = ?",
             (notes, summary_id),
         )
+
+
+# ----------------------------------------------------------------- jobs
+
+
+_JOBS_UNION_SQL = """
+SELECT * FROM (
+  SELECT 'ocr' AS kind, r.id AS id, r.doc_id AS doc_id,
+    d.original_name AS doc_name, r.engine AS engine, r.model AS model,
+    r.dpi AS dpi, r.langs AS langs, NULL AS preset, NULL AS instruction,
+    r.status AS status, r.error AS error,
+    r.prompt_tokens AS prompt_tokens, r.eval_tokens AS eval_tokens,
+    r.render_ms AS render_ms, r.ocr_ms AS ocr_ms, r.total_ms AS total_ms,
+    r.rating AS rating, r.created_at AS created_at,
+    r.started_at AS started_at, r.finished_at AS finished_at,
+    (r.id = d.active_run_id) AS is_active
+  FROM ocr_runs r JOIN documents d ON d.id = r.doc_id
+  UNION ALL
+  SELECT 'summary' AS kind, s.id AS id, s.doc_id AS doc_id,
+    d.original_name AS doc_name, NULL AS engine, s.model AS model,
+    NULL AS dpi, NULL AS langs, s.preset AS preset,
+    s.instruction AS instruction, s.status AS status, s.error AS error,
+    s.prompt_tokens AS prompt_tokens, s.eval_tokens AS eval_tokens,
+    NULL AS render_ms, NULL AS ocr_ms, s.total_ms AS total_ms,
+    s.rating AS rating, s.created_at AS created_at,
+    s.started_at AS started_at, s.finished_at AS finished_at,
+    NULL AS is_active
+  FROM summaries s JOIN documents d ON d.id = s.doc_id
+)
+ORDER BY created_at DESC, id DESC
+"""
+
+# Same FIFO tuple queue_ahead() sorts by — kept in one place so the two
+# can never disagree about ordering (finding 4): (created_at, kind, id).
+# ``created_at`` is only second-resolution, so ties are broken by kind
+# ('ocr' before 'summary') then id — an approximation of true enqueue
+# order for same-second multi-uploads, not a guarantee.
+_QUEUED_FIFO_SQL = """
+SELECT 'ocr' AS kind, id, created_at FROM ocr_runs WHERE status = 'queued'
+UNION ALL
+SELECT 'summary' AS kind, id, created_at FROM summaries WHERE status = 'queued'
+ORDER BY created_at, kind, id
+"""
+
+
+def list_jobs(limit: int = 50) -> list[dict]:
+    """Merged, newest-first view of ``ocr_runs`` and ``summaries`` for the
+    Jobs page — the two are independent tables/id sequences, so this is
+    the only place that shows them as one FIFO queue.
+
+    Each dict carries a normalized shape (``kind`` is ``'ocr'`` or
+    ``'summary'``; fields the other kind doesn't have are ``None``), an
+    ``is_active`` flag for OCR rows (whether this run is the document's
+    ``active_run_id`` — ``None`` for summary rows), and a 0-based
+    ``queue_position`` for anything still 'queued' — ``None`` once a job
+    has been dequeued.
+
+    ``queue_position`` is computed from a separate, unbounded query over
+    *every* still-queued job of either kind — never from the ``limit``-ed
+    rows returned here, which would silently mislabel position for
+    anything queued past the display cutoff (finding 3). Rows beyond
+    ``limit`` are dropped only after ordering; queued/running jobs are
+    always the most recently created ones, so they are never among the
+    rows cut off.
+    """
+    conn = get_conn()
+    rows = [dict(row) for row in
+            conn.execute(_JOBS_UNION_SQL + " LIMIT ?", (limit,)).fetchall()]
+    for row in rows:
+        if row["kind"] == "ocr":
+            row["is_active"] = bool(row["is_active"])
+    queued = conn.execute(_QUEUED_FIFO_SQL).fetchall()
+    positions = {(job["kind"], job["id"]): i for i, job in enumerate(queued)}
+    for job in rows:
+        job["queue_position"] = positions.get((job["kind"], job["id"]))
+    return rows

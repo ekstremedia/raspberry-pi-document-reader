@@ -28,6 +28,12 @@
   </div>
 </section>
 
+<div class="paused-banner{{ '' if (queue_paused and (doc.status in ('queued', 'rendering', 'ocr') or has_active_summary)) else ' hidden' }}" id="doc-paused-banner">
+  ⏸ Queue paused — the running job finishes normally, nothing new starts until resumed.
+  <span class="pause-hint"
+        title="A model already generating cannot be paused mid-page — pause only stops the next job from starting.">ⓘ</span>
+</div>
+
 <section class="progress-card" id="progress-card">
   <div class="phase-track" id="phase-track">
     <div class="phase" data-phase="upload"><span class="phase-dot"></span>Upload</div>
@@ -114,6 +120,7 @@
      data-error="{{ doc.error or '' }}"
      data-page-count="{{ doc.page_count or 0 }}"
      data-queue-ahead="{{ queue_ahead or 0 }}"
+     data-queue-paused="{{ '1' if queue_paused else '' }}"
      data-models-url="{{ url_for('main.api_models') }}"
      data-text-models-url="{{ url_for('main.api_models') }}?kind=text"
      data-summaries-url="{{ url_for('main.summaries', doc_id=doc.id) }}"

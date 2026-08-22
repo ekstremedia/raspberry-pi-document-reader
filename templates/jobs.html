@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Jobs · Pi Document Reader{% endblock %}
+{% block content %}
+<div class="jobs-toolbar">
+  <h1>Jobs</h1>
+  <button class="btn btn-accent" id="pause-toggle" type="button"
+          data-paused="{{ '1' if queue_paused else '' }}">
+    {{ '▶ Resume queue' if queue_paused else '⏸ Pause queue' }}
+  </button>
+  <span class="pause-hint"
+        title="A model already generating cannot be paused mid-page — pause only stops the next job from starting.">
+    ⓘ why can't it pause mid-job?
+  </span>
+</div>
+
+<div class="paused-banner{{ '' if queue_paused else ' hidden' }}" id="paused-banner">
+  ⏸ Queue paused — running jobs finish normally, nothing new starts until resumed.
+  <span class="pause-hint"
+        title="A model already generating cannot be paused mid-page — pause only stops the next job from starting.">ⓘ</span>
+</div>
+
+<div class="job-row-head">
+  <span>When</span>
+  <span>Document</span>
+  <span>Kind</span>
+  <span>Model</span>
+  <span>Status</span>
+  <span>Metrics</span>
+  <span></span>
+</div>
+<div class="job-rows" id="job-rows">
+  <p class="jobs-empty" id="jobs-empty">Loading…</p>
+</div>
+
+<div id="jobs-data" hidden
+     data-events-url="{{ url_for('main.jobs_events') }}"
+     data-jobs-url="{{ url_for('main.api_jobs') }}"
+     data-pause-url="{{ url_for('main.api_queue_pause') }}"
+     data-resume-url="{{ url_for('main.api_queue_resume') }}"></div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/jobs.js') }}"></script>
+{% endblock %}

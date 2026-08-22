@@ -28,7 +28,32 @@
 
   let pageCount = parseInt(data.pageCount, 10) || 0;
   let status = data.status;
+  let queuePaused = !!data.queuePaused;
+  // Last queue_ahead value learned from either the server-rendered page
+  // or a live snapshot — the queue_state handler has no fresher number
+  // of its own, so it reuses this instead of the stale server-render
+  // value it used to re-parse from `data` every time (finding 10).
+  let queueAheadLast = parseInt(data.queueAhead, 10) || 0;
+  const pausedBanner = document.getElementById("doc-paused-banner");
   const pageState = new Map(); // page_no -> status
+
+  function queuedCaption(n) {
+    const base = n > 0
+      ? `Queued — ${n} job${n > 1 ? "s" : ""} ahead of this one. ` +
+        "Processing runs one job at a time."
+      : "Queued — starting shortly…";
+    return queuePaused ? base + " Queue paused." : base;
+  }
+
+  // Shown whenever the queue is paused *and* this document has anything
+  // that would otherwise be moving — its own OCR run, or a summary
+  // (finding 9: summaries never touch documents.status, so the OCR
+  // status check alone would miss a paused summary-only case).
+  function updatePausedBanner() {
+    const active = status === "queued" || status === "rendering"
+      || status === "ocr" || anySummaryActive();
+    pausedBanner.classList.toggle("hidden", !(queuePaused && active));
+  }
 
   // ---------- helpers ----------
   function setStatus(next, error) {
@@ -42,6 +67,7 @@
     errorBox.classList.toggle("hidden", !error);
     if (error) errorBox.textContent = error;
     updatePhases();
+    updatePausedBanner();
   }
 
   // Retry can switch model; populate the picker once.
@@ -605,6 +631,12 @@
 
   // ---------- snapshot / SSE ----------
   function applySnapshot(s) {
+    // queuePaused/queueAheadLast come from every snapshot, not only while
+    // this document is itself 'queued' — a summary can be queued/running
+    // against an otherwise-finished document, and the paused banner needs
+    // the current flag regardless (finding 10).
+    if (typeof s.queue_paused === "boolean") queuePaused = s.queue_paused;
+    if (typeof s.queue_ahead === "number") queueAheadLast = s.queue_ahead;
     if (s.summaries) {
       for (const row of s.summaries) upsertSummary(row, row.live);
       if (activeSummary === null && s.summaries.length)
@@ -639,12 +671,9 @@
       caption.textContent = "Failed.";
       caret.style.display = "none";
     } else if (s.doc.status === "queued") {
-      const n = s.queue_ahead || 0;
-      caption.textContent = n > 0
-        ? `Queued — ${n} document${n > 1 ? "s" : ""} ahead of this one. ` +
-          "Processing runs one document at a time."
-        : "Queued — starting shortly…";
+      caption.textContent = queuedCaption(queueAheadLast);
     }
+    updatePausedBanner();
   }
 
   let source = null;
@@ -705,6 +734,11 @@
       maybeDisconnect();
     });
     es.addEventListener("status", (e) => setStatus(JSON.parse(e.data).status));
+    es.addEventListener("queue_state", (e) => {
+      queuePaused = JSON.parse(e.data).paused;
+      if (status === "queued") caption.textContent = queuedCaption(queueAheadLast);
+      updatePausedBanner();
+    });
     es.addEventListener("log", (e) => addLog(JSON.parse(e.data).msg));
     es.addEventListener("page_count", (e) => ensureGrid(JSON.parse(e.data).total));
     es.addEventListener("progress", (e) => {
@@ -757,11 +791,7 @@
   setStatus(status, data.error || null);
   ensureGrid(pageCount);
   if (status === "queued") {
-    const n = parseInt(data.queueAhead, 10) || 0;
-    caption.textContent = n > 0
-      ? `Queued — ${n} document${n > 1 ? "s" : ""} ahead of this one. ` +
-        "Processing runs one document at a time."
-      : "Queued — starting shortly…";
+    caption.textContent = queuedCaption(queueAheadLast);
   }
   if (status === "done" || status === "error") {
     for (let n = 1; n <= pageCount; n++) setThumb(n);
@@ -774,8 +804,13 @@
       caption.textContent = "Failed.";
     }
     // A finished document may still have a summary running (e.g. after a
-    // reload): fetch the list first, then go live only if one is.
-    loadSummaries().then(() => { if (anySummaryActive()) ensureConnected(); });
+    // reload): fetch the list first, then go live only if one is — and
+    // recheck the paused banner, since anySummaryActive() was empty the
+    // first time setStatus() ran, above.
+    loadSummaries().then(() => {
+      updatePausedBanner();
+      if (anySummaryActive()) ensureConnected();
+    });
   } else {
     connect();
   }

@@ -19,7 +19,7 @@ import db
 import ocr_service
 import summarizer
 import worker
-from events import broker
+from events import GLOBAL_CHANNEL, broker
 
 bp = Blueprint("main", __name__)
 
@@ -169,7 +169,8 @@ def document(doc_id):
     ahead = db.queue_ahead(doc_id) if doc["status"] == "queued" else 0
     return render_template(
         "document.html", doc=doc, pages=db.get_pages(doc_id),
-        queue_ahead=ahead,
+        queue_ahead=ahead, queue_paused=db.effective_queue_paused(),
+        has_active_summary=db.has_active_summary(doc_id),
         ocr_elapsed=_elapsed(doc["started_at"], doc["finished_at"]),
         presets=config.SUMMARY_PRESETS,
         default_preset=config.DEFAULT_SUMMARY_PRESET,
@@ -221,6 +222,7 @@ def events(doc_id):
                 "live": live or None,
                 "queue_ahead": (db.queue_ahead(doc_id)
                                 if doc["status"] == "queued" else 0),
+                "queue_paused": db.effective_queue_paused(),
             }
             yield sse("snapshot", snapshot)
 
@@ -471,6 +473,23 @@ def new_run(doc_id):
     return redirect(url_for("main.document", doc_id=doc_id), code=303)
 
 
+@bp.post("/doc/<int:doc_id>/run/<int:run_id>/delete")
+def delete_run(doc_id, run_id):
+    """Delete one OCR run's record — mirrors ``delete_summary`` but,
+    unlike it, refuses outright while the run is still active rather than
+    cancelling it first: stopping a whole document's in-flight OCR from a
+    single run's Delete button on the Jobs list would be surprising."""
+    row = db.get_ocr_run(run_id)
+    if row is None or row["doc_id"] != doc_id:
+        abort(404)
+    if row["status"] in ("queued", "rendering", "ocr"):
+        return _conflict(doc_id, "Stop this run before deleting it.")
+    result = db.delete_ocr_run(run_id)
+    if result.get("reconciled"):
+        worker.reconcile_deleted_run(result["doc_id"], result["promoted_run_id"])
+    return jsonify({"ok": True})
+
+
 @bp.post("/doc/<int:doc_id>/stop")
 def stop(doc_id):
     doc = _get_doc_or_404(doc_id)
@@ -491,6 +510,8 @@ def stop(doc_id):
     elif doc["status"] in ("rendering", "ocr"):
         if run_id is not None:
             worker.request_cancel_run(run_id)
+    if _wants_json():
+        return jsonify({"ok": True})
     return redirect(url_for("main.document", doc_id=doc_id), code=303)
 
 
@@ -505,3 +526,69 @@ def delete(doc_id):
     if _wants_json():
         return jsonify({"ok": True})
     return redirect(url_for("main.index"), code=303)
+
+
+# ------------------------------------------------------------------ jobs
+
+
+@bp.get("/jobs")
+def jobs_page():
+    return render_template("jobs.html", queue_paused=db.effective_queue_paused())
+
+
+@bp.get("/api/jobs")
+def api_jobs():
+    return jsonify({
+        "jobs": db.list_jobs(),
+        "queue_paused": db.effective_queue_paused(),
+    })
+
+
+@bp.post("/api/queue/pause")
+def api_queue_pause():
+    worker.pause_queue()
+    return jsonify({"ok": True, "queue_paused": True})
+
+
+@bp.post("/api/queue/resume")
+def api_queue_resume():
+    worker.resume_queue()
+    return jsonify({"ok": True, "queue_paused": False})
+
+
+@bp.get("/jobs/events")
+def jobs_events():
+    """Global SSE channel: job lifecycle + pause/resume, for the Jobs
+    page. Snapshot-on-subscribe mirrors the per-document ``events()``
+    pattern, just keyed on the reserved ``GLOBAL_CHANNEL`` broker id
+    instead of a document id."""
+
+    def sse(event: str, data: dict) -> str:
+        return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+    def generate():
+        q = broker.subscribe(GLOBAL_CHANNEL)
+        try:
+            yield sse("snapshot", {
+                "jobs": db.list_jobs(),
+                "queue_paused": db.effective_queue_paused(),
+            })
+            while True:
+                try:
+                    kind, payload = q.get(timeout=config.HEARTBEAT_SECONDS)
+                except queue.Empty:
+                    yield ": ping\n\n"
+                    continue
+                yield sse(kind, payload)
+        finally:
+            broker.unsubscribe(GLOBAL_CHANNEL, q)
+
+    return Response(
+        generate(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )

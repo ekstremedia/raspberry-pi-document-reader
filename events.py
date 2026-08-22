@@ -10,6 +10,12 @@ from __future__ import annotations
 import queue
 import threading
 
+# Reserved broker key for system-wide events (job lifecycle, queue
+# pause/resume, model pulls in Phase 5) — no real document ever has this
+# id (AUTOINCREMENT starts at 1), so it can never collide with a
+# per-document subscription.
+GLOBAL_CHANNEL = 0
+
 
 class EventBroker:
     def __init__(self) -> None:
@@ -68,6 +74,11 @@ class EventBroker:
                 self._live.pop(doc_id, None)
 
     def _update_live(self, doc_id: int, kind: str, payload: dict) -> None:
+        if doc_id == GLOBAL_CHANNEL:
+            # Job lifecycle/pause events on the reserved channel are pure
+            # broadcast — nothing ever "reconnects" to catch up on partial
+            # OCR/summary state for it, so it must never accumulate one.
+            return
         state = self._live.setdefault(doc_id, dict(_BLANK, summaries={}))
         if kind.startswith("summary_"):
             self._update_summary(state, kind, payload)

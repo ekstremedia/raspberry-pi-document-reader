@@ -17,7 +17,7 @@ import config
 import db
 import ocr_service
 import summarizer
-from events import broker
+from events import GLOBAL_CHANNEL, broker
 
 # Jobs are (kind, id): ("ocr", run_id) for an OCR run, ("summary",
 # summary_id). One queue for both — Ollama runs one model at a time on
@@ -28,13 +28,64 @@ _cancel_lock = threading.Lock()
 _cancelled: set[tuple[str, int]] = set()
 _active_clients: dict[tuple[str, int], object] = {}
 
+# Flipped by pause_queue()/resume_queue() (both run in-process — gunicorn
+# is workers=1 — so an in-memory Event is enough for same-process
+# routes); start_worker() re-derives it from the persisted setting so a
+# restart does not silently un-pause the box.
+_paused = threading.Event()
+# How often _run() re-checks the pause flag / polls an empty queue.
+# Deliberately short: a real pause must take effect quickly, and a job
+# already popped off the queue is never interrupted by it either way.
+_POLL_SECONDS = 1.0
+
+
+def is_queue_paused() -> bool:
+    return _paused.is_set()
+
+
+def pause_queue() -> None:
+    """Pause the queue between jobs; whatever is running now keeps running."""
+    db.set_setting("queue_paused", "true")
+    _paused.set()
+    broker.publish(GLOBAL_CHANNEL, "queue_paused", {})
+    for doc_id in db.list_active_document_ids():
+        broker.publish(doc_id, "queue_state", {"paused": True})
+
+
+def resume_queue() -> None:
+    db.set_setting("queue_paused", "false")
+    _paused.clear()
+    broker.publish(GLOBAL_CHANNEL, "queue_resumed", {})
+    for doc_id in db.list_active_document_ids():
+        broker.publish(doc_id, "queue_state", {"paused": False})
+
+
+def _publish_job_queued(kind: str, job_id: int) -> None:
+    """Broadcast a job's arrival on the global channel — the only signal
+    an open Jobs page gets while the queue is paused, when job_started/
+    job_finished never fire (finding 1a). Covers every enqueue path in
+    one place: upload(), new_run(), summarize() and a Jobs-page re-run
+    all call enqueue_run()/enqueue_summary(); so does the stale-run
+    requeue at boot."""
+    row = db.get_ocr_run(job_id) if kind == "ocr" else db.get_summary(job_id)
+    if row is None:
+        return
+    doc = db.get_document(row["doc_id"])
+    broker.publish(GLOBAL_CHANNEL, "job_queued", {
+        "kind": kind, "id": job_id, "doc_id": row["doc_id"],
+        "doc_name": doc["original_name"] if doc is not None else None,
+        "model": row["model"],
+    })
+
 
 def enqueue_run(run_id: int) -> None:
     _queue.put(("ocr", run_id))
+    _publish_job_queued("ocr", run_id)
 
 
 def enqueue_summary(summary_id: int) -> None:
     _queue.put(("summary", summary_id))
+    _publish_job_queued("summary", summary_id)
 
 
 def _request_cancel(job: tuple[str, int]) -> None:
@@ -76,12 +127,27 @@ def _clear_cancel(job: tuple[str, int]) -> None:
         _active_clients.pop(job, None)
 
 
+def _restore_paused_state() -> None:
+    """Re-derive the in-memory pause flag from the persisted setting.
+
+    Called once at boot: pause_queue()/resume_queue() flip ``_paused``
+    directly (no restart needed to take effect within one process), but a
+    restart must not silently un-pause the box — the Event itself does
+    not survive a process restart, the setting row does.
+    """
+    if db.effective_queue_paused():
+        _paused.set()
+    else:
+        _paused.clear()
+
+
 def start_worker() -> None:
     """Start the worker thread exactly once per process."""
     if _started.is_set():
         return
     _started.set()
     db.init_db()
+    _restore_paused_state()
     db.requeue_stale_summaries()
     for run_id in db.requeue_stale_runs():
         enqueue_run(run_id)
@@ -91,6 +157,28 @@ def start_worker() -> None:
 
 def doc_dir(doc_id: int):
     return config.STORAGE_DIR / str(doc_id)
+
+
+def reconcile_deleted_run(doc_id: int, promoted_run_id: int | None) -> None:
+    """Filesystem half of ``db.delete_ocr_run()``'s reconciliation
+    (finding 8) — call only when it reports ``reconciled: True``; a
+    delete that did not touch the document's active run changes nothing
+    here either.
+
+    Rewrites ``result.md`` from the promoted run's pages, or removes it
+    if no run remains active. A no-op if the document's directory is
+    already gone (deleted out from under this call) — nothing to
+    reconcile in that case.
+    """
+    base = doc_dir(doc_id)
+    if not base.exists():
+        return
+    result_path = base / "result.md"
+    if promoted_run_id is None:
+        result_path.unlink(missing_ok=True)
+        return
+    texts = db.get_run_page_texts(promoted_run_id)
+    ocr_service.save_markdown_atomic(result_path, "\n\n".join(texts))
 
 
 def _log_writer(doc_id: int):
@@ -107,13 +195,42 @@ def _log_writer(doc_id: int):
     return log_file, log_line
 
 
-def _run() -> None:
-    while True:
-        kind, job_id = _queue.get()
+def _run(max_iterations: int | None = None) -> None:
+    """The worker loop. ``max_iterations`` is only ever set by tests — one
+    iteration is one pause-check-and-poll cycle, not one completed job, so
+    tests can drive the loop deterministically without a real thread.
+    """
+    iterations = 0
+    while max_iterations is None or iterations < max_iterations:
+        iterations += 1
+        if _paused.is_set():
+            # Never pop from the queue while paused — a job already
+            # running (popped before pause_queue() was called) is
+            # unaffected and keeps going to completion regardless.
+            time.sleep(_POLL_SECONDS)
+            continue
+        try:
+            kind, job_id = _queue.get(timeout=_POLL_SECONDS)
+        except queue.Empty:
+            continue
+        if _paused.is_set():
+            # pause_queue() raced with this get(): the item was already
+            # popped by the time the flag flipped. A job must never start
+            # after /api/queue/pause has returned, so push it back rather
+            # than process it now. This re-queues to the back of the
+            # line — a technical reorder behind anything enqueued in the
+            # meantime — which is acceptable on a single-worker box where
+            # "behind" only ever means the next poll, not another job's
+            # worth of time (finding 5).
+            _queue.task_done()
+            _queue.put((kind, job_id))
+            continue
         # A cancel flag set while nothing was running would otherwise
         # survive here and abort this job the moment it starts; a freshly
         # dequeued job always begins uncancelled.
         _clear_cancel((kind, job_id))
+        broker.publish(GLOBAL_CHANNEL, "job_started",
+                       {"kind": kind, "id": job_id})
         try:
             # A Stop abandons its Ollama request rather than killing it;
             # let it drain before this job loads another model.
@@ -140,6 +257,8 @@ def _run() -> None:
                                    {"message": str(exc), "run_id": job_id})
         finally:
             _queue.task_done()
+            broker.publish(GLOBAL_CHANNEL, "job_finished",
+                           {"kind": kind, "id": job_id})
 
 
 def _process(run_id: int) -> None:
@@ -183,6 +302,15 @@ def _process(run_id: int) -> None:
         elif kind == "progress":
             log_line(f"{payload['phase']}: page {payload['current']}"
                      f"/{payload['total']}")
+            # Coarse (page-granularity) progress only — no stream chunks
+            # on the global channel — so the Jobs page can show the
+            # running row's phase/page without subscribing per-document
+            # (finding 1b).
+            broker.publish(GLOBAL_CHANNEL, "job_progress", {
+                "kind": "ocr", "id": run_id, "doc_id": doc_id,
+                "phase": payload.get("phase"), "current": payload.get("current"),
+                "total": payload.get("total"),
+            })
         elif kind == "page_done":
             log_line(f"page {payload['page']}/{payload['total']} finished"
                      f" ({payload['status']}, {len(payload['text'])} chars)")

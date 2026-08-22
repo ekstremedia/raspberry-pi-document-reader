@@ -17,6 +17,16 @@
     <span class="brand-icon">📄</span>
     <span class="brand-name">Pi Document Reader</span>
   </a>
+  <nav class="topnav">
+    <a class="topnav-link{{ ' active' if request.endpoint == 'main.index' }}"
+       href="{{ url_for('main.index') }}">Documents</a>
+    <a class="topnav-link{{ ' active' if request.endpoint == 'main.jobs_page' }}"
+       href="{{ url_for('main.jobs_page') }}">Jobs</a>
+    {# Settings and About land in Phase 5 — placeholders keep the nav's
+       final shape visible without linking to routes that don't exist yet. #}
+    <span class="topnav-link topnav-soon" title="Coming soon">Settings</span>
+    <span class="topnav-link topnav-soon" title="Coming soon">About</span>
+  </nav>
   <span class="brand-sub">local OCR · Raspberry Pi 5</span>
 </header>
 <main class="container">
