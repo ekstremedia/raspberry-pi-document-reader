@@ -63,9 +63,10 @@ def test_document_page_context_includes_runs_and_stats(client):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
     run_id = db.create_ocr_run_and_activate(
         doc_id, "tesseract", "tesseract", 150, "nor+eng")
-    db.set_page_count(doc_id, 2)
-    db.set_page_text(doc_id, 1, "done", "hello")
-    db.set_page_text(doc_id, 2, "done", "world")
+    db.set_document_page_count(doc_id, 2)
+    db.init_run_pages(run_id, 2)
+    db.set_run_page(run_id, 1, "done", "hello")
+    db.set_run_page(run_id, 2, "done", "world")
     db.finish_ocr_run(run_id, render_ms=1000, ocr_ms=4000, total_ms=5000)
     db.set_document_status(doc_id, "done")
 
@@ -283,15 +284,17 @@ def test_activate_run_switches_active_and_rewrites_result_md(client):
     worker.doc_dir(doc_id).mkdir(parents=True)
     run1 = db.create_ocr_run_and_activate(
         doc_id, "tesseract", "tesseract", 150, "nor+eng")
-    db.set_page_count(doc_id, 1)
-    db.set_page_text(doc_id, 1, "done", "run1 text")
+    db.set_document_page_count(doc_id, 1)
+    db.init_run_pages(run1, 1)
+    db.set_run_page(run1, 1, "done", "run1 text")
     db.finish_ocr_run(run1)
     db.set_document_status(doc_id, "done")
 
     run2 = db.create_ocr_run_and_activate(
         doc_id, "ollama", "qwen2.5vl:3b", 150, None)
-    db.set_page_count(doc_id, 1)
-    db.set_page_text(doc_id, 1, "done", "run2 text")
+    db.set_document_page_count(doc_id, 1)
+    db.init_run_pages(run2, 1)
+    db.set_run_page(run2, 1, "done", "run2 text")
     db.finish_ocr_run(run2)
     db.set_document_status(doc_id, "done")
     assert db.get_document(doc_id)["active_run_id"] == run2
@@ -342,8 +345,9 @@ def test_activate_run_409_while_document_has_run_in_flight(client, in_flight_sta
     worker.doc_dir(doc_id).mkdir(parents=True)
     run1 = db.create_ocr_run_and_activate(
         doc_id, "tesseract", "tesseract", 150, "nor+eng")
-    db.set_page_count(doc_id, 1)
-    db.set_page_text(doc_id, 1, "done", "run1 text")
+    db.set_document_page_count(doc_id, 1)
+    db.init_run_pages(run1, 1)
+    db.set_run_page(run1, 1, "done", "run1 text")
     db.finish_ocr_run(run1)
     db.set_document_status(doc_id, "done")
 
@@ -367,9 +371,10 @@ def test_run_pages_returns_pages_for_a_specific_run(client):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
     run1 = db.create_ocr_run_and_activate(
         doc_id, "tesseract", "tesseract", 150, "nor+eng")
-    db.set_page_count(doc_id, 2)
-    db.set_page_text(doc_id, 1, "done", "one")
-    db.set_page_text(doc_id, 2, "empty", "")
+    db.set_document_page_count(doc_id, 2)
+    db.init_run_pages(run1, 2)
+    db.set_run_page(run1, 1, "done", "one")
+    db.set_run_page(run1, 2, "empty", "")
     db.finish_ocr_run(run1)
     db.set_document_status(doc_id, "done")
 
@@ -382,6 +387,29 @@ def test_run_pages_returns_pages_for_a_specific_run(client):
     assert [p["page_no"] for p in body["pages"]] == [1, 2]
     assert body["pages"][0]["text"] == "one"
     assert body["pages"][1]["status"] == "empty"
+
+
+def test_page_text_route_carries_per_page_stats(client):
+    """F3: GET /doc/<id>/page/<n>/text must serve prompt_tokens/eval_tokens
+    /ms too, not just status/text — document.js's addPageText() needs them
+    for the active run's own text view (not just the compare/pinned-run
+    view, which already went through get_run_pages)."""
+    _, test_client = client
+    doc_id = db.create_document("a.pdf", ".pdf", "ollama", 150)
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "ollama", "qwen3:1.7b", 150, None)
+    db.init_run_pages(run_id, 1)
+    db.set_run_page(run_id, 1, "done", "hello",
+                    prompt_tokens=10, eval_tokens=20, ms=500)
+
+    resp = test_client.get(
+        f"/doc/{doc_id}/page/1/text",
+        headers={"Accept": "application/json"})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["prompt_tokens"] == 10
+    assert body["eval_tokens"] == 20
+    assert body["ms"] == 500
 
 
 def test_run_pages_404_for_run_of_another_doc(client):

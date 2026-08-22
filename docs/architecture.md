@@ -50,8 +50,9 @@ Browser ── HTTP + SSE ──> Apache :80 (/docs, mod_proxy_http)
    broker's in-memory partial-text buffer for anything mid-run), then
    relays every subsequent broker event live. A `: ping` comment every
    `HEARTBEAT_SECONDS` (15 s) keeps Apache's 60 s proxy idle timeout from
-   closing the connection; the events endpoint is exempted from
-   mod_deflate so nothing is buffered.
+   closing the connection; both this per-document events endpoint and the
+   Jobs page's global `GET /jobs/events` stream are exempted from
+   mod_deflate (`deploy/pidocreader-apache.conf`) so nothing is buffered.
 
 Reconnecting or reloading mid-job never loses state: the snapshot is
 rebuilt from SQLite (durable) plus the broker's live buffer (in-memory,

@@ -71,6 +71,24 @@ def test_list_jobs_merges_ocr_and_summary_in_fifo_order(fresh_db):
     assert ocr_job["doc_id"] == doc_id
 
 
+def test_list_jobs_carries_output_language_for_summary_not_ocr(fresh_db):
+    """F1: the union SQL must select summaries.output_language (NULL for
+    the ocr arm) so a Translate-preset re-run built from a job dict never
+    silently drops the language."""
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    summary_id = db.create_summary(
+        doc_id, "qwen3:1.7b", "translate", None,
+        output_language="Norwegian")
+
+    jobs = {j["kind"]: j for j in db.list_jobs()}
+    assert jobs["summary"]["id"] == summary_id
+    assert jobs["summary"]["output_language"] == "Norwegian"
+    assert jobs["ocr"]["id"] == run_id
+    assert jobs["ocr"]["output_language"] is None
+
+
 def test_list_jobs_position_none_once_dequeued(fresh_db):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
     run_id = db.create_ocr_run_and_activate(
@@ -146,6 +164,58 @@ def test_run_loop_resume_drains_queue(fresh_db, monkeypatch):
 
     assert processed == [("ocr", 1), ("summary", 2)]
     assert worker._queue.empty()
+
+
+def test_process_summary_publishes_throttled_progress_on_global_channel(
+        fresh_db, storage_dir, monkeypatch):
+    """F13: _process_summary published nothing on the global channel, so
+    a running summary's Jobs-page row looked dead — throttled roughly
+    1/s off cumulative streamed chars, mirroring OCR's own page-progress
+    emit rate."""
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.set_document_page_count(doc_id, 1)
+    db.init_run_pages(run_id, 1)
+    db.set_run_page(run_id, 1, "done", "hello world")
+    db.finish_ocr_run(run_id)
+    db.set_document_status(doc_id, "done")
+    summary_id = db.create_summary(doc_id, "qwen3:1.7b", "profile", None)
+
+    # Deterministic clock so the 1s throttle window is exercised exactly:
+    # first chunk always emits (nothing published yet), the second is
+    # too soon (+0.5s), the third clears the window (+0.6s more = 1.1s).
+    clock = [0.0]
+    monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
+
+    def fake_summarize(model, messages, emit, cancelled=None):
+        emit("summary_chunk", {"text": "a" * 10})
+        clock[0] += 0.5
+        emit("summary_chunk", {"text": "b" * 10})
+        clock[0] += 0.6
+        emit("summary_chunk", {"text": "c" * 10})
+        return "final text", "", {}
+
+    monkeypatch.setattr(worker.summarizer, "summarize", fake_summarize)
+
+    q = broker.subscribe(GLOBAL_CHANNEL)
+    try:
+        worker._process_summary(summary_id)
+        seen = []
+        while True:
+            try:
+                seen.append(q.get_nowait())
+            except queue_mod.Empty:
+                break
+    finally:
+        broker.unsubscribe(GLOBAL_CHANNEL, q)
+
+    progress = [p for k, p in seen if k == "job_progress" and p["kind"] == "summary"]
+    assert len(progress) == 2
+    assert progress[0] == {"kind": "summary", "id": summary_id,
+                           "doc_id": doc_id, "phase": "summarizing",
+                           "chars": 10}
+    assert progress[1]["chars"] == 30
 
 
 def test_pause_queue_sets_flag_and_persists_setting(fresh_db):

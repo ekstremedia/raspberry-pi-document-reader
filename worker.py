@@ -594,11 +594,34 @@ def _process_summary(summary_id: int) -> None:
     cancelled = lambda: _is_cancelled(job)
     log_file, log_line = _log_writer(doc_id)
 
+    # F13: _process_summary published nothing on the global channel, so
+    # a running summary's Jobs-page row looked dead. summarizer.summarize
+    # has no page-granularity phase the way OCR does, so cumulative
+    # streamed chars stands in for progress — throttled to roughly 1/s,
+    # same rate/reasoning as _process's own page-progress emit (finding
+    # 1b: no raw per-chunk spam on the channel every open Jobs/document
+    # page shares).
+    chars_so_far = 0
+    # -inf, not 0.0: guarantees the first chunk always publishes
+    # immediately (real time.monotonic() values are large/uptime-based,
+    # so 0.0 happened to work by coincidence, not by construction).
+    last_progress_emit = float("-inf")
+
     def emit(kind: str, payload: dict) -> None:
+        nonlocal chars_so_far, last_progress_emit
         if kind == "log":
             log_line(f"Summary #{summary_id} [{model}]: {payload['msg']}")
             broker.publish(doc_id, "log", payload)
             return
+        if kind == "summary_chunk":
+            chars_so_far += len(payload.get("text") or "")
+            now = time.monotonic()
+            if now - last_progress_emit >= 1.0:
+                last_progress_emit = now
+                broker.publish(GLOBAL_CHANNEL, "job_progress", {
+                    "kind": "summary", "id": summary_id, "doc_id": doc_id,
+                    "phase": "summarizing", "chars": chars_so_far,
+                })
         broker.publish(doc_id, kind, {"id": summary_id, **payload})
 
     try:
@@ -680,6 +703,14 @@ def _process_pull(model: str) -> None:
         client = ollama.Client(host=db.effective_ollama_url(),
                                timeout=config.MODEL_PULL_IDLE_TIMEOUT)
         _register_client(job, client)
+        # F8: a pull is a multi-GB download that must never proceed with
+        # another model still resident — same eviction the OCR/summary
+        # paths do before their own first request (ocr_service.
+        # recognize_images / summarizer.summarize), just before this
+        # loop's first request instead of before a recognize/summarize
+        # call. ``keep=model`` mirrors that call shape even though a
+        # pull does not itself load the model into inference RAM.
+        ocr_service.unload_other_models(client, model)
         for chunk in client.pull(model, stream=True):
             if _is_cancelled(job):
                 raise ocr_service.OCRCancelled("Cancelled by user")

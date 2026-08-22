@@ -37,8 +37,8 @@ def _doc_with_text(doc_id=None):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
     run_id = db.create_ocr_run_and_activate(
         doc_id, "tesseract", "tesseract", 150, "nor+eng")
-    db.set_page_count(doc_id, 1)
-    db.set_page_text(doc_id, 1, "done", "some recognized text")
+    db.init_run_pages(run_id, 1)
+    db.set_run_page(run_id, 1, "done", "some recognized text")
     db.finish_ocr_run(run_id, total_ms=100)
     db.set_document_status(doc_id, "done")
     return doc_id, run_id

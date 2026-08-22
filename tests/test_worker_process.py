@@ -191,3 +191,106 @@ def test_cached_render_branch_falls_back_when_thumb_missing(
     assert called["render"] is True
     run = db.get_ocr_run(run_id)
     assert run["status"] == "done"
+
+
+# ----------------------------------------------- OCRCancelled / OCRServiceError
+
+def _doc_with_good_run_then_new_run(model="qwen3:1.7b", dpi=200):
+    """A document with one 'done' run (tesseract/150, so F2's model/dpi
+    mirroring below is observable), then a second, freshly-activated run
+    on a different engine/model/dpi — the one the test drives through
+    worker._process()."""
+    doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
+    good_run = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.set_document_page_count(doc_id, 1)
+    db.init_run_pages(good_run, 1)
+    db.set_run_page(good_run, 1, "done", "good text")
+    db.finish_ocr_run(good_run)
+    db.set_document_status(doc_id, "done")
+
+    run_id = db.create_ocr_run_and_activate(doc_id, "ollama", model, dpi, None)
+    return doc_id, good_run, run_id
+
+
+def test_process_ocr_cancelled_persists_partial_metrics_and_reactivates(
+        fresh_db, storage_dir, monkeypatch):
+    """F12: a Stop mid-recognize must end the run 'cancelled' with
+    whatever partial metrics/tokens the interrupted page(s) carried
+    (finding 5's record_run_metrics, not silently discarded), leave
+    documents.status 'error' (finding 2/'cancelled' is not a legal
+    documents.status), and — per F2 — reactivate_best_run must mirror the
+    promoted run's model/dpi back onto the document, not just its id."""
+    doc_id, good_run, run_id = _doc_with_good_run_then_new_run()
+
+    def fake_render_pdf(pdf_path, dpi, pages_dir, thumbs_dir, emit,
+                        cancelled=None):
+        emit("page_count", {"total": 2})
+        return [pages_dir / "page_0001.png", pages_dir / "page_0002.png"]
+
+    def fake_recognize_images(model, image_paths, emit, page_done,
+                              cancelled=None, register_client=None,
+                              langs=None):
+        page_done(1, "done", "partial",
+                  {"prompt_tokens": 10, "eval_tokens": 20, "total_ms": 500}, 500)
+        raise ocr_service.OCRCancelled("Cancelled by user")
+
+    monkeypatch.setattr(ocr_service, "cached_render", lambda *a, **k: None)
+    monkeypatch.setattr(ocr_service, "render_pdf", fake_render_pdf)
+    monkeypatch.setattr(ocr_service, "recognize_images", fake_recognize_images)
+
+    worker._process(run_id)
+
+    run = db.get_ocr_run(run_id)
+    assert run["status"] == "cancelled"
+    assert run["render_ms"] is not None
+    assert run["total_ms"] is not None
+    assert run["prompt_tokens"] == 10
+    assert run["eval_tokens"] == 20
+
+    doc = db.get_document(doc_id)
+    assert doc["status"] == "error"
+    assert doc["error"] == "Stopped by user"
+    assert doc["active_run_id"] == good_run
+    assert doc["model"] == "tesseract"
+    assert doc["dpi"] == 150
+
+
+def test_process_ocr_service_error_persists_partial_metrics_and_reactivates(
+        fresh_db, storage_dir, monkeypatch):
+    """F12: same contract as the OCRCancelled branch, for a real OCR
+    failure (not a user Stop) mid-recognize."""
+    doc_id, good_run, run_id = _doc_with_good_run_then_new_run()
+
+    def fake_render_pdf(pdf_path, dpi, pages_dir, thumbs_dir, emit,
+                        cancelled=None):
+        emit("page_count", {"total": 2})
+        return [pages_dir / "page_0001.png", pages_dir / "page_0002.png"]
+
+    def fake_recognize_images(model, image_paths, emit, page_done,
+                              cancelled=None, register_client=None,
+                              langs=None):
+        page_done(1, "done", "partial",
+                  {"prompt_tokens": 5, "eval_tokens": 9, "total_ms": 300}, 300)
+        raise ocr_service.OCRServiceError("model unreachable")
+
+    monkeypatch.setattr(ocr_service, "cached_render", lambda *a, **k: None)
+    monkeypatch.setattr(ocr_service, "render_pdf", fake_render_pdf)
+    monkeypatch.setattr(ocr_service, "recognize_images", fake_recognize_images)
+
+    worker._process(run_id)
+
+    run = db.get_ocr_run(run_id)
+    assert run["status"] == "error"
+    assert run["error"] == "model unreachable"
+    assert run["render_ms"] is not None
+    assert run["total_ms"] is not None
+    assert run["prompt_tokens"] == 5
+    assert run["eval_tokens"] == 9
+
+    doc = db.get_document(doc_id)
+    assert doc["status"] == "error"
+    assert doc["error"] == "model unreachable"
+    assert doc["active_run_id"] == good_run
+    assert doc["model"] == "tesseract"
+    assert doc["dpi"] == 150

@@ -70,9 +70,13 @@ meaning of "run", "job", "active run", "engine", "preset", and friends.
   and default OCR model, choose which Tesseract languages are installed,
   and set a default summary output language.
 - **About page** — live Pi model, hostname, OS, uptime, RAM/swap/zram
-  usage, disk usage, CPU temperature and throttling flags, and which
-  service processes (gunicorn, Ollama, Apache) are up.
-- **Stop / Retry / Delete** any document, run, or summary in any state.
+  usage, disk usage, CPU temperature and throttling flags, and whether
+  gunicorn and Ollama are up (no Apache probe exists — Apache sits in
+  front of the app, so a probe from inside it couldn't see Apache's own
+  state anyway).
+- **Stop / Retry / Delete** any document, run, or summary — Retry works
+  in any state; Delete of a queued/running *run* is refused until it is
+  stopped first (Delete of a queued/running *summary* stops it for you).
   Retry can switch engine, model, or DPI without losing earlier attempts.
 - **Per-document logs** — every step is appended to
   `storage/<id>/log.txt`; the document page can tail it live.
@@ -123,9 +127,13 @@ Without sudo, `pkill -9 -f gunicorn` kills the gunicorn process; systemd's
 (plain `pkill gunicorn`, no `-9`) exits gunicorn gracefully and does
 **not** count as a failure, so it will not trigger that restart.
 
-- **Restarting mid-job** re-queues the interrupted OCR run (it re-renders
-  and re-OCRs from page 1) or marks an interrupted summary as
-  "Interrupted by a server restart" — summaries are not auto-retried.
+- **Restarting mid-job**: only a run/summary still *queued* (never
+  actually started) is re-enqueued unchanged. A run/summary already
+  `rendering`/`ocr`/`running` when the restart happened is instead marked
+  `error` — `"Interrupted by a server restart"` — rather than resumed; a
+  deliberate choice, not a gap: a fresh run/summary is cheap to relaunch,
+  and trusting a crashed process's mid-flight recognized text/summary
+  text is not.
 - **Stop is near-instant** for both OCR and summaries: each Ollama request
   runs in a helper thread the worker polls, so Stop abandons a request
   blocked in prefill instead of waiting for it. The abandoned request
@@ -146,6 +154,16 @@ for the full tables and how they were taken.
 |---|---|---|
 | `tesseract` | ~1.4 s | default; a 248-page PDF finishes in ~10 min |
 | `glm-ocr:q8_0` | ~2-3 min | best quality/structure, much slower |
+
+Per-run token counts depend on the Ollama model runner actually sending
+a final metrics chunk (`prompt_eval_count`/`eval_count`) on the chat
+stream — not every model does. `glm-ocr:q8_0` on Ollama 0.32.11 was
+observed (2026-08-22, runs 17/18 on doc 903) to end its stream on a
+natural stop with no `done=True` chunk at all (only a `num_predict`-
+forced "length" stop sends one), so those runs show a real duration but
+no token counts; `qwen3` and other text/summary models do send it. This
+is an upstream model-runner quirk, not a bug in this app — duration
+always falls back to wall-clock timing either way.
 
 Every model needs meaningfully more RAM resident than its file size (KV
 cache at `num_ctx 8192`), and **two models must never be resident

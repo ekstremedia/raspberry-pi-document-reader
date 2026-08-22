@@ -113,6 +113,57 @@ def test_process_pull_success_updates_registry_and_invalidates_cache(
     assert "qwen3:0.6b" not in ocr_service._capabilities_cache
 
 
+class ResidentTrackingClient:
+    """Reports one resident model via ps(), tracks generate(keep_alive=0)
+    eviction calls and pull() — for F8: a pull must evict any resident
+    model before its download stream starts, not just before OCR/summary
+    requests."""
+    _client = _FakeHTTPX()
+
+    def __init__(self, chunks, resident):
+        self._chunks = chunks
+        self._resident = resident
+        self.evicted = []
+        self.ps_called_before_pull = None
+
+    class _Model:
+        def __init__(self, name):
+            self.model = name
+
+    class _Ps:
+        def __init__(self, models):
+            self.models = models
+
+    def ps(self):
+        return self._Ps([self._Model(n) for n in self._resident])
+
+    def generate(self, model, prompt, keep_alive):
+        self.evicted.append(model)
+
+    def pull(self, model, stream=True):
+        # By the time pull() is called, unload_other_models() must
+        # already have evicted the resident model — proves ordering,
+        # not just that eviction happened at some point (F8).
+        self.ps_called_before_pull = list(self.evicted)
+        return iter(self._chunks)
+
+
+def test_process_pull_evicts_resident_model_before_starting_stream(
+        fresh_db, monkeypatch):
+    fake_client = ResidentTrackingClient(
+        [FakeChunk("success")], resident=["glm-ocr:q8_0"])
+    monkeypatch.setattr(worker.ollama, "Client", lambda **kw: fake_client)
+
+    worker.enqueue_pull("qwen3:0.6b")
+    worker._process_pull("qwen3:0.6b")
+
+    assert fake_client.evicted == ["glm-ocr:q8_0"]
+    # Ordering: eviction happened before pull()'s first chunk was
+    # requested, not interleaved with or after the download.
+    assert fake_client.ps_called_before_pull == ["glm-ocr:q8_0"]
+    assert worker.pull_status("qwen3:0.6b")["status"] == "done"
+
+
 def test_process_pull_publishes_progress_and_done_on_global_channel(
         fresh_db, monkeypatch):
     chunks = [

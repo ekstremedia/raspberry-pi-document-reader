@@ -45,6 +45,13 @@
 
   function progressText(p) {
     if (!p) return null;
+    // F13: a summary's job_progress carries no page-granularity phase
+    // the way OCR's does — cumulative streamed chars stands in for it.
+    if (p.kind === "summary") {
+      return typeof p.chars === "number"
+        ? `${p.phase || "summarizing"}: ${p.chars} chars`
+        : (p.phase || "summarizing");
+    }
     const phase = p.phase || "working";
     return p.total ? `${phase}: page ${p.current}/${p.total}` : phase;
   }
@@ -192,7 +199,8 @@
         : `${root}doc/${job.doc_id}/summarize`;
       const payload = job.kind === "ocr"
         ? { model: job.model, dpi: job.dpi, langs: job.langs || "" }
-        : { model: job.model, preset: job.preset, instruction: job.instruction || "" };
+        : { model: job.model, preset: job.preset, instruction: job.instruction || "",
+            output_language: job.output_language || "" };
       postJson(url, payload).then((r) => {
         if (!r.ok) return r.json().then((d) => alert(d.error || "Re-run failed."));
         fetchJobs();
@@ -319,34 +327,59 @@
   });
 
   // ----- live updates -----
-  const es = new EventSource(data.eventsUrl);
-  es.addEventListener("snapshot", (e) => applyState(JSON.parse(e.data)));
-  // Job lifecycle / pause events don't carry the full list — just
-  // trigger a fresh snapshot fetch, same as a reconnect would. job_queued
-  // fires for every enqueue, including while paused — the only signal an
-  // open Jobs page gets in that case (finding 1a).
-  ["job_queued", "job_started", "job_finished", "queue_paused", "queue_resumed"].forEach((ev) =>
-    es.addEventListener(ev, fetchJobs)
-  );
-  es.addEventListener("job_progress", (e) => {
-    const d = JSON.parse(e.data);
-    if (d.kind === "pull") {
-      // job_finished (fired generically for every kind) already triggers
-      // a fetchJobs() re-render on completion; this only patches the
-      // progress bar in between, mirroring the OCR/summary branch below.
-      const row = rowsEl.querySelector(`[data-job-key="${jobKey("pull", d.id)}"]`);
-      const meta = row && row.querySelector('[data-role="meta"]');
-      if (meta) {
-        updatePullProgress(meta, {
-          status: d.status, completed: d.completed, total: d.total,
-          message: d.status, error: d.error,
-        });
+  let es = null;
+
+  function attachEventListeners(source) {
+    source.addEventListener("snapshot", (e) => applyState(JSON.parse(e.data)));
+    // Job lifecycle / pause events don't carry the full list — just
+    // trigger a fresh snapshot fetch, same as a reconnect would. job_queued
+    // fires for every enqueue, including while paused — the only signal an
+    // open Jobs page gets in that case (finding 1a).
+    ["job_queued", "job_started", "job_finished", "queue_paused", "queue_resumed"].forEach((ev) =>
+      source.addEventListener(ev, fetchJobs)
+    );
+    source.addEventListener("job_progress", (e) => {
+      const d = JSON.parse(e.data);
+      if (d.kind === "pull") {
+        // job_finished (fired generically for every kind) already triggers
+        // a fetchJobs() re-render on completion; this only patches the
+        // progress bar in between, mirroring the OCR/summary branch below.
+        const row = rowsEl.querySelector(`[data-job-key="${jobKey("pull", d.id)}"]`);
+        const meta = row && row.querySelector('[data-role="meta"]');
+        if (meta) {
+          updatePullProgress(meta, {
+            status: d.status, completed: d.completed, total: d.total,
+            message: d.status, error: d.error,
+          });
+        }
+        return;
       }
-      return;
+      progress[jobKey(d.kind, d.id)] = d;
+      const row = rowsEl.querySelector(`[data-job-key="${jobKey(d.kind, d.id)}"]`);
+      const meta = row && row.querySelector('[data-role="meta"]');
+      if (meta) meta.textContent = progressText(d) || meta.textContent;
+    });
+  }
+
+  function connectEvents() {
+    es = new EventSource(data.eventsUrl);
+    attachEventListeners(es);
+  }
+
+  connectEvents();
+
+  // F10: an open Jobs page would otherwise hold this EventSource open
+  // forever, even in a background tab nobody is looking at — close it
+  // while hidden, and reopen with an immediate re-fetch (not a stale
+  // wait for the new connection's own snapshot event) the moment it
+  // becomes visible again, mirroring about.js's poll()/visibilitychange
+  // pattern.
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (es) { es.close(); es = null; }
+    } else if (es === null) {
+      connectEvents();
+      fetchJobs();
     }
-    progress[jobKey(d.kind, d.id)] = d;
-    const row = rowsEl.querySelector(`[data-job-key="${jobKey(d.kind, d.id)}"]`);
-    const meta = row && row.querySelector('[data-role="meta"]');
-    if (meta) meta.textContent = progressText(d) || meta.textContent;
   });
 })();

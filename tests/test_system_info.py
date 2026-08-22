@@ -130,8 +130,82 @@ def test_memory_info_handles_empty_meminfo(monkeypatch):
     assert mem["swap_total_mb"] == 0
 
 
+_PI5_CPUINFO = """processor\t: 0
+BogoMIPS\t: 108.00
+CPU implementer\t: 0x41
+CPU architecture: 8
+CPU variant\t: 0x4
+CPU part\t: 0xd0b
+CPU revision\t: 1
+
+Revision\t: d04170
+Serial\t\t: 14bc048cc59ea6d5
+Model\t\t: Raspberry Pi 5 Model B Rev 1.0"""
+
+
+def test_cpu_model_falls_back_to_model_line_and_cpu_part_on_pi5(monkeypatch):
+    """F5: a Pi 5's /proc/cpuinfo has neither 'model name' nor 'hardware'
+    — only a per-core 'CPU part' and a board-level 'Model' line."""
+    monkeypatch.setattr(
+        system_info, "_read_text",
+        lambda path: _PI5_CPUINFO if "cpuinfo" in str(path) else None,
+    )
+    assert system_info.cpu_model() == \
+        "Raspberry Pi 5 Model B Rev 1.0 (Cortex-A76)"
+
+
+def test_cpu_model_prefers_model_name_line_when_present(monkeypatch):
+    text = "model name\t: Intel(R) Core(TM) i7\nModel\t\t: something else"
+    monkeypatch.setattr(
+        system_info, "_read_text",
+        lambda path: text if "cpuinfo" in str(path) else None,
+    )
+    assert system_info.cpu_model() == "Intel(R) Core(TM) i7"
+
+
+def test_cpu_model_falls_back_to_uname_when_cpuinfo_has_nothing_useful(
+        monkeypatch):
+    monkeypatch.setattr(
+        system_info, "_read_text",
+        lambda path: "processor\t: 0\n" if "cpuinfo" in str(path) else None,
+    )
+    monkeypatch.setattr(system_info.platform, "machine", lambda: "aarch64")
+    assert system_info.cpu_model() == "aarch64"
+
+
+def test_cpu_model_none_when_cpuinfo_unreadable(monkeypatch):
+    monkeypatch.setattr(system_info, "_read_text", lambda path: None)
+    assert system_info.cpu_model() is None
+
+
 def test_disk_usage_none_on_missing_path(tmp_path):
     assert system_info.disk_usage(tmp_path / "does-not-exist" / "deeper") is None
+
+
+def test_storage_content_bytes_sums_recursively(tmp_path):
+    """F6: storage/'s own content size, not shutil.disk_usage's
+    whole-filesystem numbers — storage/<doc_id>/pages/... is nested, so
+    this must recurse."""
+    doc_dir = tmp_path / "storage" / "1" / "pages"
+    doc_dir.mkdir(parents=True)
+    (doc_dir / "page_0001.png").write_bytes(b"x" * 1234)
+    assert system_info.storage_content_bytes(tmp_path / "storage") == 1234
+
+
+def test_snapshot_disk_storage_reports_content_bytes(monkeypatch, tmp_path):
+    monkeypatch.setattr(system_info.subprocess, "run", _raise_missing_binary)
+    monkeypatch.setattr(config, "STORAGE_DIR", tmp_path)
+
+    class FailingOllamaClient:
+        def __init__(self, **kw):
+            raise ConnectionError("refused")
+
+    monkeypatch.setattr(system_info.ollama, "Client", FailingOllamaClient)
+    (tmp_path / "1").mkdir()
+    (tmp_path / "1" / "original.pdf").write_bytes(b"x" * 42)
+
+    data = system_info.snapshot("http://localhost:11434")
+    assert data["disk_storage"] == {"content_bytes": 42}
 
 
 def test_snapshot_is_sane_json_shape_with_vcgencmd_missing(monkeypatch):

@@ -40,8 +40,17 @@ keys with no `config.py` constant at all, a literal default). A family of
 `effective_tesseract_langs`, `effective_default_output_language`,
 `effective_queue_paused`) is the single sanctioned way to read one of
 these values anywhere in the app: each resolves the `settings` row if
-present, falling back to the `config.py` default otherwise. Nothing reads
-`config.OLLAMA_URL` (etc.) directly outside of `_SETTINGS_DEFAULTS` itself.
+present, falling back to the `config.py` default otherwise. In practice
+almost nothing else reads `config.OLLAMA_URL`/`config.TESSERACT_LANGS`
+directly — but not literally nothing: `summarizer.list_text_models`/
+`ocr_service.list_models` still declare `url: str = config.OLLAMA_URL` as
+a function-default argument (every call site passes
+`db.effective_ollama_url()` explicitly, so the default is never actually
+exercised, but the constant is read at *def* time regardless), and
+`ocr_service.recognize_images`'s Tesseract path falls back to
+`config.TESSERACT_LANGS` directly (`langs or config.TESSERACT_LANGS`)
+whenever a run's own `langs` column is `NULL` — a real, live fallback for
+older/degenerate rows, not just dead code.
 
 The Settings page (`GET /settings`, `POST /api/settings`) is a thin CRUD
 UI over this table; `POST /api/settings` only ever writes the fixed set of

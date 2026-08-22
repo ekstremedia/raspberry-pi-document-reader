@@ -160,6 +160,27 @@ def test_post_settings_default_output_language_round_trips(client):
     assert db.effective_default_output_language() is None
 
 
+def test_post_settings_rejects_output_language_not_in_curated_list(client):
+    """F4: default_output_language is a free-text setting stored
+    unvalidated, but summarize() only accepts config.SUMMARY_OUTPUT_
+    LANGUAGES — a value outside that list must 400 here too, or a bad
+    Settings value would only surface later as a 400 on every summary."""
+    resp = client.post("/api/settings",
+                       json={"default_output_language": "Klingon"})
+    assert resp.status_code == 400
+    assert db.effective_default_output_language() is None
+
+
+def test_settings_page_renders_output_language_select(client, monkeypatch):
+    monkeypatch.setattr(ocr_service, "tesseract_list_langs",
+                        lambda: ["eng", "nor"])
+    resp = client.get("/settings")
+    html = resp.get_data(as_text=True)
+    assert 'value="" selected>Same as document</option>' in html
+    for lang in config.SUMMARY_OUTPUT_LANGUAGES:
+        assert f'<option value="{lang}"' in html
+
+
 def test_post_settings_rejects_unknown_key(client):
     resp = client.post("/api/settings", json={"nonsense_key": "x"})
     assert resp.status_code == 400

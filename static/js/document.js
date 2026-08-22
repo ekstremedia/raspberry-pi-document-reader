@@ -88,6 +88,23 @@
     return `${Math.floor(s / 60)} min ${s % 60} s`;
   }
 
+  // F3: run_pages' per-page stats (prompt_tokens/eval_tokens/ms), compact
+  // and only the fields that are non-null — a Tesseract page carries only
+  // ms, an Ollama page carries both tokens and ms.
+  function pageStatsText(page) {
+    if (!page) return "";
+    const bits = [];
+    const promptTokens = page.prompt_tokens;
+    const evalTokens = page.eval_tokens;
+    if (promptTokens !== null && promptTokens !== undefined ||
+        evalTokens !== null && evalTokens !== undefined) {
+      bits.push(`${(promptTokens || 0) + (evalTokens || 0)} tok`);
+    }
+    const duration = fmtDuration(page.ms);
+    if (duration !== null) bits.push(duration);
+    return bits.join(" · ");
+  }
+
   function queuedCaption(n) {
     const base = n > 0
       ? `Queued — ${n} job${n > 1 ? "s" : ""} ahead of this one. ` +
@@ -365,7 +382,7 @@
     }
   }
 
-  function addPageText(n, st, text) {
+  function addPageText(n, st, text, page) {
     let block = pageTexts.querySelector(`[data-page="${n}"]`);
     if (!block) {
       block = document.createElement("div");
@@ -374,7 +391,9 @@
       pageTexts.appendChild(block);
     }
     const chars = text ? text.length : 0;
-    block.innerHTML = `<h4>Page ${n}<span class="page-char-count">${chars} chars</span></h4>`;
+    const statsText = pageStatsText(page);
+    block.innerHTML = `<h4>Page ${n}<span class="page-char-count">${chars} chars` +
+      (statsText ? ` · ${statsText}` : "") + `</span></h4>`;
     if (text) {
       const pre = document.createElement("pre");
       pre.textContent = text;
@@ -402,7 +421,7 @@
         .then((d) => {
           if (!viewingActiveRunText()) return; // superseded by a run switch
           if (d.status === "done" || d.status === "empty")
-            addPageText(n, d.status, d.text);
+            addPageText(n, d.status, d.text, d);
         })
         .catch(() => {})
         .finally(() => { textInFlight--; pumpTextQueue(); });
@@ -459,7 +478,7 @@
           resultsPanel.classList.add("hidden");
           return;
         }
-        for (const p of d.pages) addPageText(p.page_no, p.status, p.text);
+        for (const p of d.pages) addPageText(p.page_no, p.status, p.text, p);
       })
       .catch(() => {});
   }
@@ -943,8 +962,12 @@
     const block = document.createElement("div");
     block.className = "page-text-block compare-page-block";
     const chars = page && page.text ? page.text.length : null;
+    const statsText = pageStatsText(page);
+    const headerBits = [];
+    if (chars !== null) headerBits.push(`${chars} chars`);
+    if (statsText) headerBits.push(statsText);
     block.innerHTML = `<h4>Page ${pageNo}` +
-      (chars !== null ? `<span class="page-char-count">${chars} chars</span>` : "") +
+      (headerBits.length ? `<span class="page-char-count">${headerBits.join(" · ")}</span>` : "") +
       `</h4>`;
     const pre = document.createElement("pre");
     if (!page) pre.textContent = "(missing from this run)";
@@ -1496,7 +1519,7 @@
       const d = JSON.parse(e.data);
       samplePageDone();
       setPageState(d.page, d.status);
-      if (viewingActiveRunText()) addPageText(d.page, d.status, d.text);
+      if (viewingActiveRunText()) addPageText(d.page, d.status, d.text, d);
     });
     es.addEventListener("deleted", () => {
       closeSource();

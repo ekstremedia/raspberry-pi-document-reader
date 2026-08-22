@@ -218,45 +218,69 @@
   });
 
   // ----- live pull progress over the global jobs channel -----
-  const es = new EventSource(data.eventsUrl);
-  es.addEventListener("snapshot", (e) => {
-    const state = JSON.parse(e.data);
-    // Reconcile, not just add (finding 4): a snapshot is the full
-    // truth from the server, so anything this client still thinks is
-    // active but the snapshot no longer lists as queued/running — or
-    // doesn't mention at all, e.g. after a gunicorn restart wiped the
-    // in-process pull registry — must be dropped locally too. Otherwise
-    // a zombie "pulling… 42%" row can survive a reconnect forever.
-    const seen = new Set();
-    for (const p of state.pulls || []) {
-      seen.add(p.model);
-      if (p.status === "queued" || p.status === "running") {
-        activePulls[p.model] = p;
-      } else {
-        delete activePulls[p.model];
+  let es = null;
+
+  function attachEventListeners(source) {
+    source.addEventListener("snapshot", (e) => {
+      const state = JSON.parse(e.data);
+      // Reconcile, not just add (finding 4): a snapshot is the full
+      // truth from the server, so anything this client still thinks is
+      // active but the snapshot no longer lists as queued/running — or
+      // doesn't mention at all, e.g. after a gunicorn restart wiped the
+      // in-process pull registry — must be dropped locally too. Otherwise
+      // a zombie "pulling… 42%" row can survive a reconnect forever.
+      const seen = new Set();
+      for (const p of state.pulls || []) {
+        seen.add(p.model);
+        if (p.status === "queued" || p.status === "running") {
+          activePulls[p.model] = p;
+        } else {
+          delete activePulls[p.model];
+        }
       }
-    }
-    for (const model of Object.keys(activePulls)) {
-      if (!seen.has(model)) delete activePulls[model];
-    }
-    renderPulls();
-  });
-  es.addEventListener("job_progress", (e) => {
-    const d = JSON.parse(e.data);
-    if (d.kind !== "pull") return;
-    activePulls[d.id] = {
-      status: d.status, completed: d.completed, total: d.total,
-      message: d.status, error: d.error,
-    };
-    if (["done", "error", "cancelled"].includes(d.status)) {
+      for (const model of Object.keys(activePulls)) {
+        if (!seen.has(model)) delete activePulls[model];
+      }
       renderPulls();
-      if (d.status === "done") fetchModels();
-      setTimeout(() => {
-        delete activePulls[d.id];
+    });
+    source.addEventListener("job_progress", (e) => {
+      const d = JSON.parse(e.data);
+      if (d.kind !== "pull") return;
+      activePulls[d.id] = {
+        status: d.status, completed: d.completed, total: d.total,
+        message: d.status, error: d.error,
+      };
+      if (["done", "error", "cancelled"].includes(d.status)) {
         renderPulls();
-      }, 4000);
-    } else {
-      renderPulls();
+        if (d.status === "done") fetchModels();
+        setTimeout(() => {
+          delete activePulls[d.id];
+          renderPulls();
+        }, 4000);
+      } else {
+        renderPulls();
+      }
+    });
+  }
+
+  function connectEvents() {
+    es = new EventSource(data.eventsUrl);
+    attachEventListeners(es);
+  }
+
+  connectEvents();
+
+  // F10: don't hold this EventSource open forever in a background tab —
+  // close it while hidden and reopen the moment the tab becomes visible
+  // again; reopening itself re-triggers a fresh "snapshot" event from
+  // the server (GET /jobs/events always sends one on subscribe), which
+  // is this page's "resnapshot" — mirrors about.js's poll()/
+  // visibilitychange pattern.
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (es) { es.close(); es = null; }
+    } else if (es === null) {
+      connectEvents();
     }
   });
 

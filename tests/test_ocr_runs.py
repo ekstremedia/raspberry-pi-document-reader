@@ -7,41 +7,38 @@ from __future__ import annotations
 import db
 
 
-def test_set_page_count_creates_active_run_on_demand(fresh_db):
+def test_init_run_pages_creates_pending_rows_for_a_run(fresh_db):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
-    doc = db.get_document(doc_id)
-    assert doc["active_run_id"] is None
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
 
-    db.set_page_count(doc_id, 2)
-    doc = db.get_document(doc_id)
-    assert doc["active_run_id"] is not None
-    run = db.get_ocr_run(doc["active_run_id"])
-    assert run["engine"] == "tesseract"
-    assert run["model"] == "tesseract"
-    assert run["dpi"] == 150
-
+    db.init_run_pages(run_id, 2)
     pages = db.get_pages(doc_id)
     assert [p["page_no"] for p in pages] == [1, 2]
     assert all(p["status"] == "pending" for p in pages)
 
 
-def test_set_page_status_persists_rendered(fresh_db):
+def test_set_run_page_status_persists_rendered(fresh_db):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
-    db.set_page_count(doc_id, 1)
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.init_run_pages(run_id, 1)
     # worker.py calls this with 'rendered' while a PDF page is rasterized
     # but not yet OCR'd; document.js keys its thumbnail-visible check off
     # anything other than 'pending', so this must be persisted, not
     # silently dropped (F5).
-    db.set_page_status(doc_id, 1, "rendered")
+    db.set_run_page_status(run_id, 1, "rendered")
     page = db.get_page(doc_id, 1)
     assert page["status"] == "rendered"
 
 
-def test_set_page_text_and_get_pages_roundtrip(fresh_db):
+def test_set_run_page_and_get_pages_roundtrip(fresh_db):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
-    db.set_page_count(doc_id, 2)
-    db.set_page_text(doc_id, 1, "done", "hello")
-    db.set_page_text(doc_id, 2, "empty", "")
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.init_run_pages(run_id, 2)
+    db.set_run_page(run_id, 1, "done", "hello")
+    db.set_run_page(run_id, 2, "empty", "")
 
     page1 = db.get_page(doc_id, 1)
     assert page1["status"] == "done"
@@ -51,6 +48,22 @@ def test_set_page_text_and_get_pages_roundtrip(fresh_db):
     assert pages == [1]
     assert "hello" in text
     assert chars == len("hello")
+
+
+def test_get_page_carries_per_page_stats(fresh_db):
+    """F3: prompt_tokens/eval_tokens/ms must be selected too — the Text
+    tab's per-page header line reads them straight off get_page()."""
+    doc_id = db.create_document("a.pdf", ".pdf", "ollama", 150)
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "ollama", "qwen3:1.7b", 150, None)
+    db.init_run_pages(run_id, 1)
+    db.set_run_page(run_id, 1, "done", "hello",
+                    prompt_tokens=10, eval_tokens=20, ms=500)
+
+    page = db.get_page(doc_id, 1)
+    assert page["prompt_tokens"] == 10
+    assert page["eval_tokens"] == 20
+    assert page["ms"] == 500
 
 
 def test_delete_ocr_run_reassigns_active_run(fresh_db):
@@ -111,48 +124,67 @@ def test_run_rating_and_notes(fresh_db):
 
 def test_list_documents_pages_done_reads_active_run(fresh_db):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
-    db.set_page_count(doc_id, 2)
-    db.set_page_text(doc_id, 1, "done", "x")
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.init_run_pages(run_id, 2)
+    db.set_run_page(run_id, 1, "done", "x")
     rows = {row["id"]: row for row in db.list_documents()}
     assert rows[doc_id]["pages_done"] == 1
-    db.set_page_text(doc_id, 2, "empty", "")
+    db.set_run_page(run_id, 2, "empty", "")
     rows = {row["id"]: row for row in db.list_documents()}
     assert rows[doc_id]["pages_done"] == 2
 
 
-def test_setters_noop_on_nonexistent_document(fresh_db):
-    """v0 semantics: these were silent no-ops for a doc_id that never
-    existed; _ensure_active_run must not raise (F4)."""
-    db.set_status(999, "rendering")
-    db.set_page_count(999, 3)
-    db.set_page_status(999, 1, "done")
-    db.set_page_text(999, 1, "done", "x")
+def test_run_keyed_setters_noop_on_nonexistent_run(fresh_db):
+    """F11: the doc-keyed lazy-compat layer (db._ensure_active_run,
+    set_status, set_page_count, set_page_status, set_page_text) is gone;
+    production drives run_pages/ocr_runs entirely through the run-keyed
+    setters below. Those must themselves be silent no-ops for a run_id
+    that was never created — the same 'doc deleted mid-flight' no-op
+    contract the deleted helpers used to provide, now proven directly on
+    the setters callers actually use (worker.py, routes.py)."""
+    db.set_run_status(999, "rendering")
+    db.init_run_pages(999, 3)
+    db.set_run_page_status(999, 1, "done")
+    db.set_run_page(999, 1, "done", "x")
+    db.set_document_status(999, "error", "boom")
+    db.set_document_page_count(999, 3)
     assert db.get_document(999) is None
-    assert db.get_pages(999) == []
+    assert db.get_run_pages(999) == []
 
 
-def test_setters_noop_after_delete_mid_flight(fresh_db):
-    """routes.delete can remove a document while the worker is still
-    processing it; the worker's next db call must not raise (F4) —
-    worker._run's last-resort except handler itself calls db.set_status,
-    so a raise here would take down the single worker thread."""
+def test_run_keyed_setters_noop_after_document_deleted_mid_flight(fresh_db):
+    """routes.delete can remove a document — cascading its active run and
+    that run's run_pages — while the worker thread is still mid-job for
+    that exact run_id; the worker's next db call must not raise, or it
+    would take down the single worker thread. This end-to-end race is
+    what db._ensure_active_run's 'v0 no-op semantics' docstring used to
+    describe (F11); the run-keyed setters now carry that guarantee
+    themselves (see the try/except in db.init_run_pages/set_run_page)."""
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
-    db.set_status(doc_id, "rendering")
-    db.set_page_count(doc_id, 2)
-    db.delete_document(doc_id)
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.set_run_status(run_id, "rendering")
+    db.set_document_status(doc_id, "rendering")
+    db.init_run_pages(run_id, 2)
 
-    db.set_page_text(doc_id, 1, "done", "hello")
-    db.set_page_status(doc_id, 2, "rendered")
-    db.set_status(doc_id, "error", "Unexpected failure: boom")
+    db.delete_document(doc_id)  # cascades ocr_runs + run_pages for run_id
+
+    db.set_run_page(run_id, 1, "done", "hello")
+    db.set_run_page_status(run_id, 2, "rendered")
+    db.set_run_status(run_id, "error", "Unexpected failure: boom")
+    db.set_document_status(doc_id, "error", "Unexpected failure: boom")
 
     assert db.get_document(doc_id) is None
+    assert db.get_ocr_run(run_id) is None
 
 
 def test_delete_document_cascades_ocr_runs_and_run_pages(fresh_db):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
-    db.set_page_count(doc_id, 2)
-    db.set_page_text(doc_id, 1, "done", "hi")
-    run_id = db.get_document(doc_id)["active_run_id"]
+    run_id = db.create_ocr_run_and_activate(
+        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+    db.init_run_pages(run_id, 2)
+    db.set_run_page(run_id, 1, "done", "hi")
     assert run_id is not None
 
     db.delete_document(doc_id)
@@ -219,8 +251,8 @@ def test_create_ocr_run_and_activate_leaves_prior_run_untouched(fresh_db):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
     run1 = db.create_ocr_run_and_activate(
         doc_id, "tesseract", "tesseract", 150, "nor+eng")
-    db.set_page_count(doc_id, 1)
-    db.set_page_text(doc_id, 1, "done", "first attempt")
+    db.init_run_pages(run1, 1)
+    db.set_run_page(run1, 1, "done", "first attempt")
     db.finish_ocr_run(run1, total_ms=100)
     db.set_document_status(doc_id, "done")
 
@@ -320,16 +352,21 @@ def test_reactivate_best_run_moves_pointer_to_newest_done_run(fresh_db):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
     good_run = db.create_ocr_run_and_activate(
         doc_id, "tesseract", "tesseract", 150, "nor+eng")
-    db.set_page_count(doc_id, 1)
-    db.set_page_text(doc_id, 1, "done", "good text")
+    db.init_run_pages(good_run, 1)
+    db.set_run_page(good_run, 1, "done", "good text")
     db.finish_ocr_run(good_run)
     db.set_document_status(doc_id, "done")
 
+    # A different engine/model/dpi than the good run, so F2's model/dpi
+    # mirroring is actually observable below (not indistinguishable from
+    # doing nothing).
     failed_run = db.create_ocr_run_and_activate(
-        doc_id, "tesseract", "tesseract", 150, "nor+eng")
+        doc_id, "ollama", "qwen3:1.7b", 200, None)
     db.fail_ocr_run(failed_run, "boom")
     db.set_document_status(doc_id, "error", "boom")
     assert db.get_document(doc_id)["active_run_id"] == failed_run
+    assert db.get_document(doc_id)["model"] == "qwen3:1.7b"
+    assert db.get_document(doc_id)["dpi"] == 200
 
     db.reactivate_best_run(doc_id)
     doc = db.get_document(doc_id)
@@ -338,6 +375,10 @@ def test_reactivate_best_run_moves_pointer_to_newest_done_run(fresh_db):
     # pointer (and therefore pages_done/profile_source/text view) moves.
     assert doc["status"] == "error"
     assert doc["error"] == "boom"
+    # F2: model/dpi mirror the promoted run, the same fields
+    # set_active_run/delete_ocr_run's promotion paths keep in sync.
+    assert doc["model"] == "tesseract"
+    assert doc["dpi"] == 150
 
     page = db.get_page(doc_id, 1)
     assert page["text"] == "good text"

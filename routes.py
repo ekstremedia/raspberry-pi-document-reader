@@ -335,7 +335,9 @@ def page_text(doc_id, page_no):
     if page is None:
         abort(404)
     return jsonify({"page": page["page_no"], "status": page["status"],
-                    "text": page["text"] or ""})
+                    "text": page["text"] or "",
+                    "prompt_tokens": page["prompt_tokens"],
+                    "eval_tokens": page["eval_tokens"], "ms": page["ms"]})
 
 
 @bp.get("/doc/<int:doc_id>/log")
@@ -846,6 +848,7 @@ def settings_page():
         available_langs=ocr_service.tesseract_list_langs(),
         selected_langs=selected_langs,
         default_output_language=db.effective_default_output_language(),
+        output_languages=config.SUMMARY_OUTPUT_LANGUAGES,
     )
 
 
@@ -918,6 +921,10 @@ def api_settings():
 
     if "default_output_language" in payload:
         lang = (payload["default_output_language"] or "").strip()
+        if lang and lang not in config.SUMMARY_OUTPUT_LANGUAGES:
+            return jsonify({
+                "error": f"Unknown output language {lang!r}."
+            }), 400
         updates["default_output_language"] = lang or None
 
     for key, value in updates.items():

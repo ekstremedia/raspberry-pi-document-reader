@@ -60,7 +60,10 @@
     const root = d.disk_root;
     row(resourcesEl, "Disk (/)", root ? `${formatBytes(root.used_bytes)} / ${formatBytes(root.total_bytes)} used` : "–");
     const storage = d.disk_storage;
-    row(resourcesEl, "Disk (storage/)", storage ? `${formatBytes(storage.used_bytes)} used, ${formatBytes(storage.free_bytes)} free` : "–");
+    // F6: storage/'s own content size (recursive, actual bytes on
+    // disk), distinct from "Disk (/)" above — the root filesystem's
+    // whole-disk used/free, which storage/ shares with everything else.
+    row(resourcesEl, "Disk (storage/)", storage ? `${formatBytes(storage.content_bytes)} used` : "–");
 
     healthEl.innerHTML = "";
     row(healthEl, "SoC temperature", d.temperature_c !== null && d.temperature_c !== undefined ? `${d.temperature_c} °C` : "unavailable");

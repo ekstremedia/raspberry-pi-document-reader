@@ -384,127 +384,7 @@ def list_documents() -> list[sqlite3.Row]:
     ).fetchall()
 
 
-def _ensure_active_run(conn: sqlite3.Connection, doc_id: int) -> int | None:
-    """Return the document's active run, creating one if it has none.
-
-    Returns None if the document does not exist (e.g. deleted out from
-    under an in-flight worker job) — v0's page/status setters were silent
-    no-ops in that case, and callers must restore that behaviour rather
-    than let an exception escape into worker._run's last-resort handler.
-
-    Phase 1 keeps one run per document alive across retries (a retry
-    resets this run's pages rather than starting a new one) — real
-    per-attempt runs arrive once worker.py creates them explicitly.
-    """
-    doc = conn.execute(
-        "SELECT active_run_id, model, dpi FROM documents WHERE id = ?",
-        (doc_id,),
-    ).fetchone()
-    if doc is None:
-        return None
-    if doc["active_run_id"] is not None:
-        return doc["active_run_id"]
-    engine = _infer_engine(doc["model"])
-    cur = conn.execute(
-        "INSERT INTO ocr_runs (doc_id, engine, model, dpi, langs)"
-        " VALUES (?, ?, ?, ?, ?)",
-        (doc_id, engine, doc["model"], doc["dpi"],
-         config.TESSERACT_LANGS if engine == "tesseract" else None),
-    )
-    run_id = cur.lastrowid
-    conn.execute(
-        "UPDATE documents SET active_run_id = ? WHERE id = ?",
-        (run_id, doc_id),
-    )
-    return run_id
-
-
-def set_status(doc_id: int, status: str, error: str | None = None) -> None:
-    conn = get_conn()
-    with conn:
-        if status == "rendering":
-            conn.execute(
-                "UPDATE documents SET status = ?, error = NULL,"
-                " started_at = datetime('now') WHERE id = ?",
-                (status, doc_id),
-            )
-        elif status in ("done", "error"):
-            conn.execute(
-                "UPDATE documents SET status = ?, error = ?,"
-                " finished_at = datetime('now') WHERE id = ?",
-                (status, error, doc_id),
-            )
-        else:
-            conn.execute(
-                "UPDATE documents SET status = ?, error = ? WHERE id = ?",
-                (status, error, doc_id),
-            )
-        run_id = _ensure_active_run(conn, doc_id)
-        if run_id is None:
-            return  # document was deleted mid-flight: v0 no-op semantics
-        if status == "rendering":
-            conn.execute(
-                "UPDATE ocr_runs SET status = ?, error = NULL,"
-                " started_at = datetime('now') WHERE id = ?",
-                (status, run_id),
-            )
-        elif status in ("done", "error"):
-            conn.execute(
-                "UPDATE ocr_runs SET status = ?, error = ?,"
-                " finished_at = datetime('now') WHERE id = ?",
-                (status, error, run_id),
-            )
-        else:
-            conn.execute(
-                "UPDATE ocr_runs SET status = ?, error = ? WHERE id = ?",
-                (status, error, run_id),
-            )
-
-
-def set_page_count(doc_id: int, page_count: int) -> None:
-    conn = get_conn()
-    with conn:
-        conn.execute(
-            "UPDATE documents SET page_count = ? WHERE id = ?",
-            (page_count, doc_id),
-        )
-        run_id = _ensure_active_run(conn, doc_id)
-        if run_id is None:
-            return
-        conn.executemany(
-            "INSERT OR IGNORE INTO run_pages (run_id, page_no) VALUES (?, ?)",
-            [(run_id, n) for n in range(1, page_count + 1)],
-        )
-
-
 _RUN_PAGE_STATUSES = ("pending", "rendered", "done", "empty", "error")
-
-
-def set_page_status(doc_id: int, page_no: int, status: str) -> None:
-    if status not in _RUN_PAGE_STATUSES:
-        return
-    conn = get_conn()
-    with conn:
-        run_id = _ensure_active_run(conn, doc_id)
-        if run_id is None:
-            return
-        conn.execute(
-            "UPDATE run_pages SET status = ? WHERE run_id = ? AND page_no = ?",
-            (status, run_id, page_no),
-        )
-
-
-def set_page_text(doc_id: int, page_no: int, status: str, text: str) -> None:
-    conn = get_conn()
-    with conn:
-        run_id = _ensure_active_run(conn, doc_id)
-        if run_id is None:
-            return
-        conn.execute(
-            "UPDATE run_pages SET status = ?, text = ?"
-            " WHERE run_id = ? AND page_no = ?",
-            (status, text, run_id, page_no),
-        )
 
 
 def get_pages(doc_id: int) -> list[sqlite3.Row]:
@@ -518,7 +398,8 @@ def get_pages(doc_id: int) -> list[sqlite3.Row]:
 
 def get_page(doc_id: int, page_no: int) -> sqlite3.Row | None:
     return get_conn().execute(
-        "SELECT rp.page_no, rp.status, rp.text FROM documents d"
+        "SELECT rp.page_no, rp.status, rp.text, rp.prompt_tokens,"
+        " rp.eval_tokens, rp.ms FROM documents d"
         " JOIN run_pages rp ON rp.run_id = d.active_run_id"
         " WHERE d.id = ? AND rp.page_no = ?",
         (doc_id, page_no),
@@ -743,16 +624,26 @@ def init_run_pages(run_id: int, page_count: int) -> None:
     """Create the pending ``run_pages`` placeholder rows for this run.
 
     Keyed directly by ``run_id`` — never through ``documents.active_run_id``
-    the way the older doc-keyed ``set_page_count`` is, which can point at a
+    the way the older doc-keyed ``set_page_count`` was, which can point at a
     different run (older or, after a double-submitted new-run request,
     even a not-yet-started one) than the one actually in flight.
+
+    A silent no-op if ``run_id`` no longer exists (the document was
+    deleted out from under the worker between this run starting and its
+    first render callback landing) — the FK on ``run_pages.run_id`` would
+    otherwise raise ``IntegrityError`` and take down the single worker
+    thread over a race that is not this call's problem to solve (F11).
     """
     conn = get_conn()
     with conn:
-        conn.executemany(
-            "INSERT OR IGNORE INTO run_pages (run_id, page_no) VALUES (?, ?)",
-            [(run_id, n) for n in range(1, page_count + 1)],
-        )
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO run_pages (run_id, page_no)"
+                " VALUES (?, ?)",
+                [(run_id, n) for n in range(1, page_count + 1)],
+            )
+        except sqlite3.IntegrityError:
+            return
 
 
 def set_run_page_status(run_id: int, page_no: int, status: str) -> None:
@@ -784,17 +675,27 @@ def set_document_page_count(doc_id: int, page_count: int) -> None:
 def set_run_page(run_id: int, page_no: int, status: str, text: str | None = None,
                  prompt_tokens: int | None = None, eval_tokens: int | None = None,
                  ms: int | None = None) -> None:
+    """Upsert one page's OCR result for a specific run.
+
+    A silent no-op if ``run_id`` no longer exists (document deleted
+    mid-flight, same race ``init_run_pages`` guards against — F11): the
+    FK on ``run_pages.run_id`` would otherwise raise ``IntegrityError``
+    from inside the worker thread's page callback.
+    """
     conn = get_conn()
     with conn:
-        conn.execute(
-            "INSERT INTO run_pages (run_id, page_no, status, text,"
-            " prompt_tokens, eval_tokens, ms) VALUES (?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT (run_id, page_no) DO UPDATE SET"
-            " status = excluded.status, text = excluded.text,"
-            " prompt_tokens = excluded.prompt_tokens,"
-            " eval_tokens = excluded.eval_tokens, ms = excluded.ms",
-            (run_id, page_no, status, text, prompt_tokens, eval_tokens, ms),
-        )
+        try:
+            conn.execute(
+                "INSERT INTO run_pages (run_id, page_no, status, text,"
+                " prompt_tokens, eval_tokens, ms) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT (run_id, page_no) DO UPDATE SET"
+                " status = excluded.status, text = excluded.text,"
+                " prompt_tokens = excluded.prompt_tokens,"
+                " eval_tokens = excluded.eval_tokens, ms = excluded.ms",
+                (run_id, page_no, status, text, prompt_tokens, eval_tokens, ms),
+            )
+        except sqlite3.IntegrityError:
+            return
 
 
 def finish_ocr_run(run_id: int, prompt_tokens: int | None = None,
@@ -851,22 +752,27 @@ def reactivate_best_run(doc_id: int) -> None:
     the page-text view and ``pages_done`` are all keyed off
     ``active_run_id``, and ``result.md`` on disk is untouched by a failed
     run (only a successful one ever rewrites it), so pointing back at the
-    last 'done' run makes all of those consistent with it again. A no-op
-    if no 'done' run exists — the failed/cancelled run stays active since
-    there is nothing better to show.
+    last 'done' run makes all of those consistent with it again. Also
+    mirrors ``documents.model``/``dpi`` from the promoted run, the same
+    fields ``set_active_run``/``delete_ocr_run``'s promotion path keep in
+    sync — ``documents.status``/``error`` are deliberately left as the
+    failed run's, since the failure must stay visible. A no-op if no
+    'done' run exists — the failed/cancelled run stays active since there
+    is nothing better to show.
     """
     conn = get_conn()
     with conn:
         best = conn.execute(
-            "SELECT id FROM ocr_runs WHERE doc_id = ? AND status = 'done'"
-            " ORDER BY id DESC LIMIT 1",
+            "SELECT id, model, dpi FROM ocr_runs WHERE doc_id = ?"
+            " AND status = 'done' ORDER BY id DESC LIMIT 1",
             (doc_id,),
         ).fetchone()
         if best is None:
             return
         conn.execute(
-            "UPDATE documents SET active_run_id = ? WHERE id = ?",
-            (best["id"], doc_id),
+            "UPDATE documents SET active_run_id = ?, model = ?,"
+            " dpi = COALESCE(?, dpi) WHERE id = ?",
+            (best["id"], best["model"], best["dpi"], doc_id),
         )
 
 
@@ -1324,6 +1230,7 @@ SELECT * FROM (
   SELECT 'ocr' AS kind, r.id AS id, r.doc_id AS doc_id,
     d.original_name AS doc_name, r.engine AS engine, r.model AS model,
     r.dpi AS dpi, r.langs AS langs, NULL AS preset, NULL AS instruction,
+    NULL AS output_language,
     r.status AS status, r.error AS error,
     r.prompt_tokens AS prompt_tokens, r.eval_tokens AS eval_tokens,
     r.render_ms AS render_ms, r.ocr_ms AS ocr_ms, r.total_ms AS total_ms,
@@ -1335,7 +1242,8 @@ SELECT * FROM (
   SELECT 'summary' AS kind, s.id AS id, s.doc_id AS doc_id,
     d.original_name AS doc_name, NULL AS engine, s.model AS model,
     NULL AS dpi, NULL AS langs, s.preset AS preset,
-    s.instruction AS instruction, s.status AS status, s.error AS error,
+    s.instruction AS instruction, s.output_language AS output_language,
+    s.status AS status, s.error AS error,
     s.prompt_tokens AS prompt_tokens, s.eval_tokens AS eval_tokens,
     NULL AS render_ms, NULL AS ocr_ms, s.total_ms AS total_ms,
     s.rating AS rating, s.created_at AS created_at,

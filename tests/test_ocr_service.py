@@ -264,6 +264,52 @@ def test_recognize_images_tesseract_defaults_langs_when_none_given(
     assert calls[0][-1] == ocr_service.config.TESSERACT_LANGS
 
 
+def test_recognize_images_ollama_falls_back_to_wall_clock_with_no_done_chunk(
+        tmp_path, monkeypatch):
+    """Coordinator follow-up to F3/F15: glm-ocr:q8_0 on Ollama 0.32.11
+    was observed (2026-08-22, runs 17/18 on doc 903) ending its chat
+    stream on a natural stop without ever sending a done=True chunk at
+    all (307 chunks, all done=False) — not just missing token counts.
+    recognize_images' Ollama branch must still report a real per-page
+    ms via wall clock in that case, with stats staying {} (tokens
+    genuinely unknown, never fabricated)."""
+    image_path = tmp_path / "page_0001.png"
+    image_path.write_bytes(b"fake-png")
+
+    chunks = [FakeChunk(message=FakeMessage(content="partial text"))]
+    fake_client = FakeClient(chunks)
+    monkeypatch.setattr(ocr_service.db, "effective_ollama_url",
+                        lambda: "http://localhost:11434")
+    monkeypatch.setattr(ocr_service.ollama, "Client", lambda **kw: fake_client)
+
+    # A deterministic, always-advancing clock so the wall-clock fallback
+    # is provably positive rather than incidentally >= 0 on a fast box.
+    clock = [100.0]
+
+    def fake_monotonic():
+        clock[0] += 0.05
+        return clock[0]
+
+    monkeypatch.setattr(ocr_service.time, "monotonic", fake_monotonic)
+
+    page_done_calls = []
+
+    def page_done(page_no, status, text, stats, ms):
+        page_done_calls.append((page_no, status, text, stats, ms))
+
+    results = ocr_service.recognize_images(
+        "some-vision-model", [image_path], lambda kind, payload: None,
+        page_done,
+    )
+
+    assert results == ["partial text"]
+    assert len(page_done_calls) == 1
+    page_no, status, text, stats, ms = page_done_calls[0]
+    assert (page_no, status, text) == (1, "done", "partial text")
+    assert stats == {}
+    assert isinstance(ms, int) and ms > 0
+
+
 # ------------------------------------------------------- tesseract_list_langs
 
 

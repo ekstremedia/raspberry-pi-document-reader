@@ -7,16 +7,44 @@ from __future__ import annotations
 import doc_stats
 
 
-def test_dir_size_sums_regular_files_non_recursive(tmp_path):
+def test_dir_size_sums_regular_files_at_top_level(tmp_path):
     d = tmp_path / "pages"
     d.mkdir()
     (d / "page_0001.png").write_bytes(b"a" * 100)
     (d / "page_0002.png").write_bytes(b"b" * 250)
-    sub = d / "nested"
-    sub.mkdir()
-    (sub / "ignored.png").write_bytes(b"c" * 999)  # never recursed into
 
     assert doc_stats.dir_size(d) == 350
+
+
+def test_dir_size_recurses_into_subdirectories(tmp_path):
+    """F6: dir_size must recurse — config.STORAGE_DIR itself is
+    <doc_id>/pages/, <doc_id>/thumbs/ all the way down, and this is the
+    function F6 reuses to report storage/'s actual content size rather
+    than shutil.disk_usage's whole-filesystem numbers. This changes the
+    old non-recursive contract (pages/ and thumbs/ are always flat, so
+    it never mattered for them)."""
+    d = tmp_path / "storage"
+    d.mkdir()
+    doc1 = d / "1"
+    (doc1 / "pages").mkdir(parents=True)
+    (doc1 / "pages" / "page_0001.png").write_bytes(b"a" * 100)
+    doc2 = d / "2" / "thumbs"
+    doc2.mkdir(parents=True)
+    (doc2 / "page_0001.png").write_bytes(b"b" * 250)
+
+    assert doc_stats.dir_size(d) == 350
+
+
+def test_dir_size_excludes_named_files_at_any_depth(tmp_path):
+    """F14: pages/render.json is a cache marker, not page content, and
+    must not count towards the pages footprint."""
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    (pages / "page_0001.png").write_bytes(b"a" * 100)
+    (pages / "render.json").write_bytes(b"{}" * 50)
+
+    assert doc_stats.dir_size(pages, exclude={"render.json"}) == 100
+    assert doc_stats.dir_size(pages) == 200
 
 
 def test_dir_size_missing_directory_is_zero(tmp_path):
@@ -57,6 +85,9 @@ def test_storage_footprint_aggregates_all_three(tmp_path):
     pages = tmp_path / "pages"
     pages.mkdir()
     (pages / "page_0001.png").write_bytes(b"p" * 2000)
+    # F14: render.json is a cache marker, not page content — must be
+    # excluded from pages_bytes.
+    (pages / "render.json").write_bytes(b"{}" * 50)
     thumbs = tmp_path / "thumbs"
     thumbs.mkdir()
     (thumbs / "page_0001.png").write_bytes(b"t" * 300)

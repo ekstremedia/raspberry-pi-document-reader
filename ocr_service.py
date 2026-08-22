@@ -510,11 +510,18 @@ def recognize_images(model: str, image_paths: list[Path],
 
     ``page_done(page_no, status, text, stats, ms)`` persists each page as
     it finishes so a crash mid-document loses at most the in-flight page.
-    ``stats`` is Ollama's final-chunk metrics (``{}`` for Tesseract);
-    ``ms`` is Tesseract's own wall-clock duration for that page, or
-    Ollama's self-reported ``total_ms`` — the model's own accounting is
-    trusted over wall clock once it is available, since it excludes this
-    process's queueing/interruptible-thread overhead.
+    ``stats`` is Ollama's final-chunk metrics (``{}`` for Tesseract, or
+    for an Ollama page whose stream never delivered a ``done=True``
+    chunk at all — some model runners omit it on a natural stop rather
+    than a ``num_predict``-forced "length" stop, e.g. glm-ocr:q8_0 on
+    Ollama 0.32.11; qwen3 et al. do send it). ``ms`` is Tesseract's own
+    wall-clock duration for that page, or Ollama's self-reported
+    ``total_ms`` when present — the model's own accounting is trusted
+    over wall clock once it is available, since it excludes this
+    process's queueing/interruptible-thread overhead — falling back to
+    this process's own wall clock when the server reported no stats at
+    all, so ``ms`` is never ``None`` just because the model stayed
+    silent about it (tokens still are, in that case).
     """
     total = len(image_paths)
     use_tesseract = model == config.TESSERACT_MODEL_ID
@@ -552,9 +559,19 @@ def recognize_images(model: str, image_paths: list[Path],
                 text = _ocr_page_tesseract(image_path, langs or config.TESSERACT_LANGS)
                 ms = round((time.monotonic() - t0) * 1000)
             else:
+                t0 = time.monotonic()
                 text, stats = _ocr_page_interruptible(
                     client, model, image_path, page_no, emit, cancelled)
-                ms = stats.get("total_ms")
+                # Ollama's own total_ms is trusted over wall clock when
+                # present, but not every model runner sends a final
+                # metrics chunk on a natural stop (observed 2026-08-22:
+                # glm-ocr:q8_0 on Ollama 0.32.11 streams 307 chunks, all
+                # done=False, when num_predict never forces a "length"
+                # stop) — fall back to wall clock so ms is never None
+                # just because the server stayed silent about it. Tokens
+                # stay NULL in that case; the UI only renders non-null
+                # per-page stats fields (F3).
+                ms = stats.get("total_ms") or round((time.monotonic() - t0) * 1000)
         except OCRServiceError:
             raise
         except Exception as exc:
@@ -569,8 +586,14 @@ def recognize_images(model: str, image_paths: list[Path],
             emit("log", {"msg": f"Page {page_no}/{total} returned no text "
                                 "(blank page?), continuing."})
         page_done(page_no, status, text, stats, ms)
+        # F3: carry the same per-page stats persisted by page_done() on
+        # the live event too, so the Text tab shows them immediately
+        # instead of only after a reload re-fetches from run_pages.
         emit("page_done", {"page": page_no, "total": total,
-                           "status": status, "text": text})
+                           "status": status, "text": text,
+                           "prompt_tokens": (stats or {}).get("prompt_tokens"),
+                           "eval_tokens": (stats or {}).get("eval_tokens"),
+                           "ms": ms})
         results.append(text)
     return results
 

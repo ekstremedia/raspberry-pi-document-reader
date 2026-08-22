@@ -36,8 +36,8 @@ def test_new_run_creates_run_and_enqueues_without_touching_prior_run(client):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
     run1 = db.create_ocr_run_and_activate(
         doc_id, "tesseract", "tesseract", 150, "nor+eng")
-    db.set_page_count(doc_id, 1)
-    db.set_page_text(doc_id, 1, "done", "first run text")
+    db.init_run_pages(run1, 1)
+    db.set_run_page(run1, 1, "done", "first run text")
     db.finish_ocr_run(run1, total_ms=100)
     db.set_document_status(doc_id, "done")
 
@@ -187,8 +187,8 @@ def test_stop_queued_run_reactivates_prior_good_run(client):
     doc_id = db.create_document("a.pdf", ".pdf", "tesseract", 150)
     good_run = db.create_ocr_run_and_activate(
         doc_id, "tesseract", "tesseract", 150, "nor+eng")
-    db.set_page_count(doc_id, 1)
-    db.set_page_text(doc_id, 1, "done", "good text")
+    db.init_run_pages(good_run, 1)
+    db.set_run_page(good_run, 1, "done", "good text")
     db.finish_ocr_run(good_run)
     db.set_document_status(doc_id, "done")
 

@@ -23,6 +23,7 @@ from pathlib import Path
 import ollama
 
 import config
+import doc_stats
 
 
 def _read_text(path: Path) -> str | None:
@@ -66,16 +67,50 @@ def kernel_version() -> str:
     return platform.release()
 
 
+# ARM "CPU part" (from /proc/cpuinfo) -> core name, for the boards this
+# app actually runs on — a Pi 5's /proc/cpuinfo has neither "model name"
+# nor "hardware" (x86/older-Pi fields), only a per-core "CPU part" and a
+# board-level "Model" line (F5).
+_ARM_CPU_PARTS = {
+    "0xd03": "Cortex-A53",   # Pi 3
+    "0xd08": "Cortex-A72",   # Pi 4
+    "0xd0b": "Cortex-A76",   # Pi 5
+}
+
+
 def cpu_model() -> str | None:
     text = _read_text(Path("/proc/cpuinfo"))
     if not text:
         return None
+    model_name: str | None = None
+    board_model: str | None = None
+    cpu_part: str | None = None
     for line in text.splitlines():
-        if line.lower().startswith(("model name", "hardware")):
+        lower = line.lower()
+        if lower.startswith(("model name", "hardware")):
             parts = line.split(":", 1)
-            if len(parts) == 2:
-                return parts[1].strip()
-    return None
+            if len(parts) == 2 and model_name is None:
+                model_name = parts[1].strip()
+        elif lower.startswith("model") and model_name is None:
+            parts = line.split(":", 1)
+            if len(parts) == 2 and board_model is None:
+                board_model = parts[1].strip()
+        elif lower.startswith("cpu part"):
+            parts = line.split(":", 1)
+            if len(parts) == 2 and cpu_part is None:
+                cpu_part = parts[1].strip().lower()
+    if model_name:
+        return model_name
+    core = _ARM_CPU_PARTS.get(cpu_part)
+    if board_model and core:
+        return f"{board_model} ({core})"
+    if board_model:
+        return board_model
+    if core:
+        return core
+    # Last resort: at least report the architecture (uname -m) rather
+    # than None on a box /proc/cpuinfo says nothing useful about.
+    return platform.machine() or None
 
 
 def cpu_count() -> int:
@@ -137,6 +172,19 @@ def disk_usage(path: Path) -> dict | None:
         return None
     return {"total_bytes": usage.total, "used_bytes": usage.used,
             "free_bytes": usage.free}
+
+
+def storage_content_bytes(path: Path) -> int:
+    """Actual on-disk bytes of everything under ``path`` (F6) —
+    ``shutil.disk_usage(config.STORAGE_DIR)`` reports the whole
+    filesystem storage/ happens to live on, not what storage/ itself
+    holds. Recursive (``doc_stats.dir_size`` walks subdirectories), so
+    this correctly sums every ``<doc_id>/pages/``, ``<doc_id>/thumbs/``,
+    etc. under it. Computed fresh on every call — storage/ is modest in
+    size on this box, so no caching is needed beyond "once per
+    snapshot() call", which this already is.
+    """
+    return doc_stats.dir_size(path)
 
 
 def uptime_seconds() -> float | None:
@@ -260,7 +308,9 @@ def snapshot(ollama_url: str) -> dict:
         "load_average": load_average(),
         "memory": memory_info(),
         "disk_root": disk_usage(Path("/")),
-        "disk_storage": disk_usage(config.STORAGE_DIR),
+        "disk_storage": {
+            "content_bytes": storage_content_bytes(config.STORAGE_DIR)
+        },
         "uptime_seconds": uptime_seconds(),
         "temperature_c": soc_temperature_c(),
         "throttle_flags": throttle_flags(),
